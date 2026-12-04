@@ -1,5 +1,12 @@
 # Memories changelog
 
+## v0.10.0
+
+- **No more running out of memory when swiping through videos.** Only the video you are looking at is loaded; the ones beside it show a still picture until you land on them, and each player holds far less video in memory. Tested with 40 back and forth swipes through long 1080p clips with memory staying flat
+- **Save the last few seconds now.** Clip mode has a new main button, Save the last N seconds now, which keeps what just happened and carries on watching. Start a clip with the last N seconds is still there for when you want to keep recording from that point. Both are also on the notification
+- The clip buffer has a size limit as well as a time limit, so a busy screen can never fill the phone's memory
+- Videos are no longer covered by the bottom bar or the strip of thumbnails: Favourite, Share, Edit and Delete are in the top bar, and only the slim scrubber sits at the bottom. The strip of thumbnails under photos is now off by default (Settings, Show a strip of thumbnails under photos)
+
 ## v0.9.4
 
 - Fixed the thin bright horizontal lines across the moving background: the strips of light were drawn overlapping by a pixel, so every strip edge showed. They now meet exactly and fade smoothly

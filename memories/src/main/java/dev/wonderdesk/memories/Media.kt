@@ -49,7 +49,7 @@ object Gallery {
         return out.sortedByDescending { it.taken }
     }
 
-    private val thumbs = object : LruCache<String, Bitmap>(64 * 1024 * 1024) { override fun sizeOf(key: String, value: Bitmap) = value.byteCount }
+    private val thumbs = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 8).toInt()) { override fun sizeOf(key: String, value: Bitmap) = value.byteCount }
     /** Library photos are cached by their id; pictures from a folder or a computer by their address, since their ids are only positions in that folder. */
     private fun key(p: Photo, px: Int) = if (p.id >= 0) "${p.id}@$px" else "${p.uri}@$px"
     fun cached(p: Photo, px: Int): Bitmap? = thumbs.get(key(p, px))

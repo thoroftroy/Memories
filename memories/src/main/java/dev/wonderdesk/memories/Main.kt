@@ -648,6 +648,8 @@ object LibraryPrefs {
             Text("Slideshow shows each photo for", Modifier.padding(start = 16.dp, top = 10.dp), style = MaterialTheme.typography.labelLarge)
             Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf(2000 to "2 s", 3500 to "3.5 s", 5000 to "5 s", 8000 to "8 s").forEach { (v, n) -> Chip(n, slide == v, { slide = v; context.prefs("memories").edit().putInt("slideMs", v).apply() }) } }
             PanelDivider()
+            var strip by remember { mutableStateOf(context.prefs("memories").getBoolean("filmstrip", false)) }
+            SwitchRow("Show a strip of thumbnails under photos", strip, { strip = it; context.prefs("memories").edit().putBoolean("filmstrip", it).apply() }, icon = WonderIcons.Collections, tint = Color(0xFF2E86DE))
             var awake by remember { mutableStateOf(context.prefs("memories").getBoolean("keepAwake", false)) }
             SwitchRow("Keep the screen on while viewing", awake, { awake = it; context.prefs("memories").edit().putBoolean("keepAwake", it).apply() }, icon = WonderIcons.Visibility, tint = Color(0xFF8E44AD))
             PanelDivider()
@@ -744,6 +746,18 @@ private fun Viewer(list: List<Photo>, start: Int, onClose: () -> Unit, onEdit: (
         }
     }
     fun isFav(ph: Photo) = favs[ph.id] ?: ph.favorite
+    fun favourite(ph: Photo) {
+        val lu = Gallery.libraryUri(context, ph)
+        if (lu == null) android.widget.Toast.makeText(context, "This file isn't in your photo library, so it can't be favourited", android.widget.Toast.LENGTH_LONG).show()
+        else { pending = "fav" to ph; runCatching { sender.launch(IntentSenderRequest.Builder(Gallery.favoriteRequest(context, listOf(lu), !isFav(ph)).intentSender).build()) } }
+    }
+    fun trash(ph: Photo) {
+        val lu = Gallery.libraryUri(context, ph)
+        if (lu == null) android.widget.Toast.makeText(context, "This file isn't in your photo library, so it can't be deleted from here", android.widget.Toast.LENGTH_LONG).show()
+        else { pending = "trash" to ph; runCatching { sender.launch(IntentSenderRequest.Builder(Gallery.trashRequest(context, listOf(lu)).intentSender).build()) } }
+    }
+    // The strip of thumbnails under a photo is optional (Settings), off unless chosen: it covered too much of the picture.
+    val filmstrip = remember { context.prefs("memories").getBoolean("filmstrip", false) }
     LaunchedEffect(slideshow) { while (slideshow) { delay(context.prefs("memories").getInt("slideMs", 3500).toLong()); if (pager.currentPage < items.lastIndex) pager.animateScrollToPage(pager.currentPage + 1) else slideshow = false } }
     // Hide the status and navigation bars along with the controls, like a proper photo viewer.
     val view = androidx.compose.ui.platform.LocalView.current
@@ -764,8 +778,8 @@ private fun Viewer(list: List<Photo>, start: Int, onClose: () -> Unit, onEdit: (
     Box(Modifier.fillMaxSize().viewerBackdrop(c, fade)) {
         HorizontalPager(pager, Modifier.fillMaxSize(), key = { items[it].id }, beyondBoundsPageCount = 1) { i ->
             val ph = items[i]
-            if (ph.video) WonderVideo(ph.uri, active = pager.currentPage == i && !pager.isScrollInProgress, controls = chrome, onToggleControls = { chrome = it; slideshow = false },
-                bottomSpace = if (secure) 0.dp else 150.dp)
+            // Videos keep their actions in the top bar, so the player's controls sit at the very bottom and cover little.
+            if (ph.video) WonderVideo(ph.uri, active = pager.currentPage == i && !pager.isScrollInProgress, controls = chrome, onToggleControls = { chrome = it; slideshow = false })
             else ZoomImage(ph, onTap = { chrome = !chrome; slideshow = false }, onDismiss = onClose, onFade = { fade = 1f - it * .85f; if (it > .05f) chrome = false })
         }
         AnimatedVisibility(chrome && current != null, Modifier.align(Alignment.TopCenter), enter = fadeIn() + slideInVertically { -it / 2 }, exit = fadeOut() + slideOutVertically { -it / 2 }) {
@@ -775,26 +789,26 @@ private fun Viewer(list: List<Photo>, start: Int, onClose: () -> Unit, onEdit: (
             ViewerTopBar(if (ph.taken <= 0L) ph.name else dayLabel(ph.day),
                 if (ph.taken <= 0L) counter else java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(ph.taken)) + " · " + ph.album + (if (counter.isNotEmpty()) " · $counter" else ""), onBack = onClose) {
                 if (!ph.video) HudButton(WonderIcons.Slideshow, if (slideshow) "Stop slideshow" else "Slideshow", c, 44.dp, tint = if (slideshow) c.accent else c.ink) { slideshow = !slideshow; chrome = !slideshow }
+                if (ph.video && !secure) {
+                    HudButton(if (isFav(ph)) WonderIcons.Favorite else WonderIcons.FavoriteBorder, "Favourite", c, 44.dp, tint = if (isFav(ph)) c.accent else c.ink) { favourite(ph) }
+                    HudButton(WonderIcons.Share, "Share", c, 44.dp) { context.share(ph.uri, ph.mime.ifBlank { "video/*" }) {} }
+                    HudButton(WonderIcons.ContentCut, "Edit", c, 44.dp) { openVideoEditor(context, ph.uri) }
+                    HudButton(WonderIcons.Delete, "Delete", c, 44.dp, tint = Color(0xFFFF7A70)) { trash(ph) }
+                }
                 HudButton(WonderIcons.Info, "Details", c, 44.dp) { info = true }
             }
         }
-        AnimatedVisibility(chrome && current != null && !secure, Modifier.align(Alignment.BottomCenter), enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut() + slideOutVertically { it / 2 }) {
+        AnimatedVisibility(chrome && current != null && !secure && current?.video != true, Modifier.align(Alignment.BottomCenter), enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut() + slideOutVertically { it / 2 }) {
             val ph = current ?: return@AnimatedVisibility
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                if (items.size > 1) Filmstrip(items, pager.currentPage) { i -> slideshow = false; scope.launch { pager.animateScrollToPage(i) } }
+                if (items.size > 1 && filmstrip) Filmstrip(items, pager.currentPage) { i -> slideshow = false; scope.launch { pager.animateScrollToPage(i) } }
                 ViewerDock {
                     ViewerAction(WonderIcons.Share, "Share") { context.share(ph.uri, ph.mime.ifBlank { if (ph.video) "video/*" else "image/*" }) {} }
-                    ViewerAction(if (isFav(ph)) WonderIcons.Favorite else WonderIcons.FavoriteBorder, "Favourite", active = isFav(ph)) {
-                        val lu = Gallery.libraryUri(context, ph)
-                        if (lu == null) android.widget.Toast.makeText(context, "This file isn't in your photo library, so it can't be favourited", android.widget.Toast.LENGTH_LONG).show()
-                        else { pending = "fav" to ph; runCatching { sender.launch(IntentSenderRequest.Builder(Gallery.favoriteRequest(context, listOf(lu), !isFav(ph)).intentSender).build()) } } }
+                    ViewerAction(if (isFav(ph)) WonderIcons.Favorite else WonderIcons.FavoriteBorder, "Favourite", active = isFav(ph)) { favourite(ph) }
                     if (!ph.video) ViewerAction(WonderIcons.Edit, "Edit") { onEdit(ph.uri) }
                     if (!ph.video) ViewerAction(WonderIcons.Layers, "Studio") { onStudio(ph.uri) }
                     else ViewerAction(WonderIcons.ContentCut, "Edit") { openVideoEditor(context, ph.uri) }
-                    ViewerAction(WonderIcons.Delete, "Delete", danger = true) {
-                        val lu = Gallery.libraryUri(context, ph)
-                        if (lu == null) android.widget.Toast.makeText(context, "This file isn't in your photo library, so it can't be deleted from here", android.widget.Toast.LENGTH_LONG).show()
-                        else { pending = "trash" to ph; runCatching { sender.launch(IntentSenderRequest.Builder(Gallery.trashRequest(context, listOf(lu)).intentSender).build()) } } }
+                    ViewerAction(WonderIcons.Delete, "Delete", danger = true) { trash(ph) }
                 }
             }
         }

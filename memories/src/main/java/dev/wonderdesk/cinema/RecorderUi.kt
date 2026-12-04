@@ -104,7 +104,9 @@ fun RecorderScreen() {
                     RecorderState.savingNow -> LoadingStatus("Saving your recording", detail = "Finishing the file and adding it to your library")
                     running && RecorderState.clipMode && !RecorderState.writing -> {
                         Text("Nothing is being saved. Memories only keeps the last ${cfg.bufferSec} seconds in memory and throws older footage away.", color = p.secondaryText, style = MaterialTheme.typography.bodyMedium)
-                        WButton("Clip the last ${cfg.bufferSec} seconds and keep recording", { RecorderService.send(c, RecorderService.ACTION_CLIP) }, kind = ButtonKind.Primary, icon = WonderIcons.Videocam)
+                        WButton("Save the last ${cfg.bufferSec} seconds now", { RecorderService.send(c, RecorderService.ACTION_SNAP) }, kind = ButtonKind.Primary, icon = WonderIcons.Save)
+                        WButton("Start a clip with the last ${cfg.bufferSec} seconds", { RecorderService.send(c, RecorderService.ACTION_CLIP) }, icon = WonderIcons.Videocam)
+                        Text("Save keeps what just happened and carries on watching. Start a clip keeps recording from there until you tap Stop.", color = p.secondaryText, style = MaterialTheme.typography.bodySmall)
                         WButton("Turn clip mode off", { RecorderService.send(c, RecorderService.ACTION_STOP) }, icon = WonderIcons.Stop)
                     }
                     running && RecorderState.clipMode -> {
@@ -117,7 +119,7 @@ fun RecorderScreen() {
                         WButton("Stop and save", { RecorderService.send(c, RecorderService.ACTION_STOP) }, kind = ButtonKind.Primary, icon = WonderIcons.Stop)
                     }
                     else -> {
-                        Text(if (cfg.clipMode) "Clip mode watches the screen without saving anything. When something worth keeping happens, tap Clip and the last ${cfg.bufferSec} seconds are saved and recording continues until you stop."
+                        Text(if (cfg.clipMode) "Clip mode watches the screen without saving anything. When something worth keeping happens, save the last ${cfg.bufferSec} seconds at once, or start a clip that begins ${cfg.bufferSec} seconds back and keeps recording until you stop."
                         else "Records everything on the screen, even other apps, calls and videos, at the quality you pick below.", color = p.secondaryText, style = MaterialTheme.typography.bodyMedium)
                         WButton(if (cfg.clipMode) "Start clip mode" else "Start recording", { go() }, kind = ButtonKind.Primary, icon = WonderIcons.Videocam)
                     }

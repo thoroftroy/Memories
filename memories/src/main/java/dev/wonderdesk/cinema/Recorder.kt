@@ -97,6 +97,9 @@ class ScreenCapture(
 ) {
     private val lock = Any()
     private val ring = ArrayDeque<Sample>()
+    /** Bytes held in [ring]. The buffer lives in the app's memory, so it is capped by size as well as by seconds. */
+    private var ringBytes = 0L
+    private val maxRingBytes = minOf(64L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 4)
     private var muxer: MediaMuxer? = null
     private var outFile: File? = null
     private var vTrack = -1
@@ -249,14 +252,49 @@ class ScreenCapture(
     }
 
     private fun onSample(s: Sample) = synchronized(lock) {
-        if (recording) writeSample(s) else { ring.addLast(s); if (!wantRecording) prune(s.ptsUs) }
+        if (recording) writeSample(s) else { ring.addLast(s); ringBytes += s.data.size; if (!wantRecording) prune(s.ptsUs) }
     }
 
     /** Drops old pieces but always keeps a whole picture group, so a saved clip starts on a clean frame. */
     private fun prune(newest: Long) {
         val keepFrom = newest - cfg.bufferSec * 1_000_000L
         val k = ring.indexOfLast { it.video && it.key && it.ptsUs <= keepFrom }
-        if (k > 0) repeat(k) { ring.removeFirst() }
+        if (k > 0) repeat(k) { ringBytes -= ring.removeFirst().data.size }
+        // Over the size cap (a very busy screen at a high bit rate): drop whole picture groups from the front.
+        while (ringBytes > maxRingBytes) {
+            val next = (1 until ring.size).firstOrNull { ring[it].video && ring[it].key } ?: break
+            repeat(next) { ringBytes -= ring.removeFirst().data.size }
+        }
+    }
+
+    /** Saves the last [sec] seconds from the buffer as a file right now, while the buffer keeps filling (nothing after the tap). */
+    fun saveBuffer(sec: Int): File? {
+        val (snap, vf, af) = synchronized(lock) {
+            if (recording || wantRecording) return null
+            Triple(ring.toList(), vFormat ?: return null, aFormat)
+        }
+        val newest = snap.lastOrNull()?.ptsUs ?: return null
+        val want = newest - sec * 1_000_000L
+        var start = snap.indexOfLast { it.video && it.key && it.ptsUs <= want }
+        if (start < 0) start = snap.indexOfFirst { it.video && it.key }
+        if (start < 0) return null
+        val f = File(ctx.cacheDir, "snap-${System.currentTimeMillis()}.mp4")
+        val m = MediaMuxer(f.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        return try {
+            val vt = m.addTrack(vf); val at = af?.let { m.addTrack(it) } ?: -1
+            m.start()
+            val base = snap[start].ptsUs
+            val info = MediaCodec.BufferInfo()
+            for (i in start until snap.size) {
+                val x = snap[i]
+                if (x.ptsUs < base) continue
+                val t = if (x.video) vt else at
+                if (t < 0) continue
+                info.set(0, x.data.size, x.ptsUs - base, if (x.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                m.writeSampleData(t, ByteBuffer.wrap(x.data), info)
+            }
+            m.stop(); f
+        } catch (e: Exception) { f.delete(); null } finally { runCatching { m.release() } }
     }
 
     /** Starts writing a file. [preSec] seconds before now come from the silent buffer. */
@@ -285,7 +323,7 @@ class ScreenCapture(
         if (start < 0) start = ring.indexOfFirst { it.video && it.key }
         recording = true
         if (start >= 0) for (i in start until ring.size) writeSample(ring[i])
-        ring.clear()
+        ring.clear(); ringBytes = 0
         RecorderState.writing = true
     }
 
@@ -328,7 +366,7 @@ class ScreenCapture(
         runCatching { venc?.stop() }; runCatching { venc?.release() }
         runCatching { aenc?.stop() }; runCatching { aenc?.release() }
         runCatching { projection.stop() }
-        ring.clear()
+        ring.clear(); ringBytes = 0
         return f
     }
 }
@@ -347,6 +385,7 @@ class RecorderService : Service() {
             ACTION_START -> begin(intent)
             ACTION_CLIP -> capture?.let { c -> if (!RecorderState.writing) { c.beginRecording(cfg.bufferSec); refreshNotice() } }
             ACTION_END_CLIP -> endClip()
+            ACTION_SNAP -> snap()
             ACTION_STOP -> shutDown()
         }
         return START_NOT_STICKY
@@ -383,6 +422,17 @@ class RecorderService : Service() {
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         runCatching { projection?.stop() }
         stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+    }
+
+    /** "Save the last N seconds": a finished file at once, and clip mode carries on watching. */
+    private fun snap() {
+        val cap = capture ?: return
+        if (!cfg.clipMode || RecorderState.writing) return
+        Thread {
+            val f = runCatching { cap.saveBuffer(cfg.bufferSec) }.getOrNull()
+            if (f != null) save(f, "Clip", then = { refreshNotice() })
+            else main.post { Toast.makeText(this, "Nothing to save yet: the buffer is still filling", Toast.LENGTH_SHORT).show() }
+        }.start()
     }
 
     private fun endClip() {
@@ -436,7 +486,7 @@ class RecorderService : Service() {
             .setContentTitle(if (clip) "Clip mode is on" else "Memories is recording your screen")
             .setContentText(if (clip) "Tap Clip to keep the last few seconds. Nothing else is saved." else "Pull down the notification shade any time to stop and save.")
             .setContentIntent(openRecordTab())
-        if (clip) b.addAction(action("Clip", ACTION_CLIP, 11)).addAction(action("Turn off", ACTION_STOP, 12)) else b.addAction(action("Stop and save", ACTION_STOP, 12))
+        if (clip) b.addAction(action("Save last ${CaptureConfig.load(this).bufferSec} s", ACTION_SNAP, 13)).addAction(action("Start clip", ACTION_CLIP, 11)).addAction(action("Turn off", ACTION_STOP, 12)) else b.addAction(action("Stop and save", ACTION_STOP, 12))
         runCatching { getSystemService(NotificationManager::class.java).notify(ALERT_ID, b.build()) }
     }
 
@@ -450,7 +500,7 @@ class RecorderService : Service() {
         if (!RecorderState.running) { dev.wonderdesk.shared.WonderAssist.clear(this, "memories", "rec"); return }
         fun pi(act: String, req: Int) = PendingIntent.getService(this, req, Intent(this, RecorderService::class.java).setAction(act), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val clip = RecorderState.clipMode
-        val acts = if (clip) { if (RecorderState.writing) listOf("Save clip" to pi(ACTION_END_CLIP, 31), "Turn off" to pi(ACTION_STOP, 32)) else listOf("Start clip" to pi(ACTION_CLIP, 33), "Turn off" to pi(ACTION_STOP, 32)) } else listOf("Stop and save" to pi(ACTION_STOP, 32))
+        val acts = if (clip) { if (RecorderState.writing) listOf("Save clip" to pi(ACTION_END_CLIP, 31), "Turn off" to pi(ACTION_STOP, 32)) else listOf("Save last ${cfg.bufferSec} s" to pi(ACTION_SNAP, 34), "Start clip" to pi(ACTION_CLIP, 33), "Turn off" to pi(ACTION_STOP, 32)) } else listOf("Stop and save" to pi(ACTION_STOP, 32))
         dev.wonderdesk.shared.WonderAssist.post(this, "memories", "rec", if (clip) (if (RecorderState.writing) "Saving a clip" else "Clip mode is on") else "Recording your screen",
             if (clip) (if (RecorderState.writing) "Recording this clip. Tap Save clip when you have what you want" else "Tap Start clip to keep the last few seconds") else "Stop and save when you are done", acts, openRecordTab(), ongoing = true)
     }
@@ -468,8 +518,8 @@ class RecorderService : Service() {
             .setContentIntent(openRecordTab())
         val c = CaptureConfig.load(this)
         if (c.clipMode && !RecorderState.writing) {
-            b.setContentTitle("Clip mode is on").setContentText("Nothing is kept except the last ${c.bufferSec} seconds. Tap Clip to save them.")
-            b.addAction(action("Clip", ACTION_CLIP, 1)); b.addAction(action("Turn off", ACTION_STOP, 2))
+            b.setContentTitle("Clip mode is on").setContentText("Keeping the last ${c.bufferSec} seconds. Save them now, or start a clip that begins with them and runs until you stop.")
+            b.addAction(action("Save last ${c.bufferSec} s", ACTION_SNAP, 4)); b.addAction(action("Start clip", ACTION_CLIP, 1)); b.addAction(action("Turn off", ACTION_STOP, 2))
         } else if (c.clipMode) {
             b.setContentTitle("Recording a clip").setContentText("Started ${c.bufferSec} seconds back. Stop to save it.").setUsesChronometer(true)
             b.addAction(action("Stop and save", ACTION_END_CLIP, 3)); b.addAction(action("Turn off", ACTION_STOP, 2))
@@ -492,6 +542,7 @@ class RecorderService : Service() {
         const val ACTION_STOP = "dev.wonderdesk.memories.REC_STOP"
         const val ACTION_CLIP = "dev.wonderdesk.memories.REC_CLIP"
         const val ACTION_END_CLIP = "dev.wonderdesk.memories.REC_END_CLIP"
+        const val ACTION_SNAP = "dev.wonderdesk.memories.REC_SNAP"
         private const val CHANNEL = "recorder_live"
         private const val ALERT_CHANNEL = "recorder_alert"
         private const val NOTE_ID = 4711
@@ -530,6 +581,8 @@ object RecorderControl {
     const val STATE = "dev.wonderdesk.memories.REC_STATE"
     const val CLIP = "dev.wonderdesk.memories.CTL_CLIP"
     const val SAVE_CLIP = "dev.wonderdesk.memories.CTL_SAVE_CLIP"
+    /** Save the last N seconds right away (clip mode keeps going). */
+    const val SNAP = "dev.wonderdesk.memories.CTL_SNAP"
     const val STOP = "dev.wonderdesk.memories.CTL_STOP"
 }
 
@@ -539,6 +592,7 @@ class RecorderControlReceiver : android.content.BroadcastReceiver() {
         when (i.action) {
             RecorderControl.CLIP -> RecorderService.send(c, RecorderService.ACTION_CLIP)
             RecorderControl.SAVE_CLIP -> RecorderService.send(c, RecorderService.ACTION_END_CLIP)
+            RecorderControl.SNAP -> RecorderService.send(c, RecorderService.ACTION_SNAP)
             RecorderControl.STOP -> RecorderService.send(c, RecorderService.ACTION_STOP)
         }
     }

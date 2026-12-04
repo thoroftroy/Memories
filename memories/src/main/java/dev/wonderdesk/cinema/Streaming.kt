@@ -46,8 +46,9 @@ object Streaming {
         val load = DefaultLoadControl.Builder()
             // Local files need little; far-away ones keep up to a minute ready and refill when it falls under 25 seconds.
             .setBufferDurationsMs(if (remote) 25_000 else 15_000, if (remote) 90_000 else 50_000, START_AHEAD_MS, REBUFFER_AHEAD_MS)
-            .setTargetBufferBytes(if (remote) 160 * 1024 * 1024 else 64 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(true)
+            // The app has a 256 MB heap: buffered video lives there, so cap it well below that (a 4K phone clip is ~6 MB a second).
+            .setTargetBufferBytes(if (remote) 80 * 1024 * 1024 else 40 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(remote)
             .build()
         val b = ExoPlayer.Builder(c).setLoadControl(load).setBandwidthMeter(DefaultBandwidthMeter.getSingletonInstance(c))
         if (remote) {
