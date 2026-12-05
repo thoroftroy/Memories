@@ -120,6 +120,23 @@ class ScreenCapture(
     private var vThread: Thread? = null
     private var aThread: Thread? = null
 
+    /**
+     * Clip mode with the screen off: there is nothing new to keep, yet the encoder would go on repeating the last
+     * picture several times a second for as long as the phone sleeps. Pause it, and ask for a clean frame on waking
+     * so a clip can start right away. A clip being saved keeps going.
+     */
+    fun screenOn(on: Boolean) {
+        if (!cfg.clipMode) return
+        if (!on && synchronized(lock) { recording }) return
+        val e = venc ?: return
+        synchronized(lock) {
+            asleep = !on
+            // What was kept before the screen went off is from another moment: a clip saved now must not jump across the gap.
+            if (on && !recording && !wantRecording) { ring.clear(); ringBytes = 0 }
+        }
+        runCatching { e.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_SUSPEND, if (on) 0 else 1); if (on) putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
+    }
+
     fun start() {
         val real = android.graphics.Point()
         @Suppress("DEPRECATION") ctx.getSystemService(WindowManager::class.java).defaultDisplay.getRealSize(real)
@@ -251,8 +268,10 @@ class ScreenCapture(
         }
     }
 
+    @Volatile private var asleep = false
+
     private fun onSample(s: Sample) = synchronized(lock) {
-        if (recording) writeSample(s) else { ring.addLast(s); ringBytes += s.data.size; if (!wantRecording) prune(s.ptsUs) }
+        if (recording) writeSample(s) else if (asleep && !wantRecording) return@synchronized else { ring.addLast(s); ringBytes += s.data.size; if (!wantRecording) prune(s.ptsUs) }
     }
 
     /** Drops old pieces but always keeps a whole picture group, so a saved clip starts on a clean frame. */
@@ -396,7 +415,11 @@ class RecorderService : Service() {
         cfg = CaptureConfig.load(this)
         val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or (if (cfg.audio == 1) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
         ensureChannel()
-        ServiceCompat.startForeground(this, NOTE_ID, notice(), types)
+        // Guarded: if Android refuses (the app left the screen too early, or the screen permission lapsed), say so
+        // instead of closing the app.
+        if (runCatching { ServiceCompat.startForeground(this, NOTE_ID, notice(), types) }.isFailure) {
+            fail("Android didn't let the recording start. Open Memories and try again."); return
+        }
         @Suppress("DEPRECATION") val data = intent.getParcelableExtra<Intent>("data")
         val code = intent.getIntExtra("code", 0)
         if (data == null) { fail("Recording was not allowed"); return }
@@ -413,6 +436,9 @@ class RecorderService : Service() {
             fail("Could not start recording: ${e.message ?: e.javaClass.simpleName}"); return
         }
         RecorderState.running = true; RecorderState.clipMode = cfg.clipMode; RecorderState.startedAt = System.currentTimeMillis(); RecorderState.message = ""
+        if (cfg.clipMode && screenWatch == null) screenWatch = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) { capture?.screenOn(i.action == Intent.ACTION_SCREEN_ON) }
+        }.also { r -> runCatching { registerReceiver(r, android.content.IntentFilter().apply { addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON) }) } }
         refreshNotice()
         announce()
     }
@@ -530,7 +556,10 @@ class RecorderService : Service() {
         return b.build()
     }
 
+    private var screenWatch: android.content.BroadcastReceiver? = null
+
     override fun onDestroy() {
+        screenWatch?.let { runCatching { unregisterReceiver(it) } }; screenWatch = null
         capture?.let { c -> Thread { runCatching { c.stop() } }.start() }
         capture = null
         RecorderState.running = false; RecorderState.writing = false; tellLauncher()
@@ -570,8 +599,14 @@ class RecorderService : Service() {
             return nm.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
         }
 
-        fun start(c: Context, resultCode: Int, data: Intent) =
-            ContextCompat.startForegroundService(c, Intent(c, RecorderService::class.java).setAction(ACTION_START).putExtra("code", resultCode).putExtra("data", data))
+        /**
+         * Called from the screen-permission result while Memories is on screen. A plain start, not startForegroundService:
+         * that one closes the app if the main thread is too busy to show the notification within a few seconds.
+         */
+        fun start(c: Context, resultCode: Int, data: Intent) {
+            runCatching { c.startService(Intent(c, RecorderService::class.java).setAction(ACTION_START).putExtra("code", resultCode).putExtra("data", data)) }
+                .onFailure { RecorderState.message = "Android didn't let the recording start. Open Memories and try again." }
+        }
         fun send(c: Context, action: String) = c.startService(Intent(c, RecorderService::class.java).setAction(action))
     }
 }

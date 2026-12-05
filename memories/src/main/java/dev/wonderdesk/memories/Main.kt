@@ -786,6 +786,7 @@ private fun Viewer(list: List<Photo>, start: Int, onClose: () -> Unit, onEdit: (
             val ph = current ?: return@AnimatedVisibility
             // Items opened from a folder (Wayfinder, a computer) have no photo date: show the file name and the position in the folder instead.
             val counter = if (items.size > 1) "${pager.currentPage + 1} of ${items.size}" else ""
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
             ViewerTopBar(if (ph.taken <= 0L) ph.name else dayLabel(ph.day),
                 if (ph.taken <= 0L) counter else java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(ph.taken)) + " · " + ph.album + (if (counter.isNotEmpty()) " · $counter" else ""), onBack = onClose) {
                 if (!ph.video) HudButton(WonderIcons.Slideshow, if (slideshow) "Stop slideshow" else "Slideshow", c, 44.dp, tint = if (slideshow) c.accent else c.ink) { slideshow = !slideshow; chrome = !slideshow }
@@ -796,6 +797,8 @@ private fun Viewer(list: List<Photo>, start: Int, onClose: () -> Unit, onEdit: (
                     HudButton(WonderIcons.Delete, "Delete", c, 44.dp, tint = Color(0xFFFF7A70)) { trash(ph) }
                 }
                 HudButton(WonderIcons.Info, "Details", c, 44.dp) { info = true }
+            }
+            if (isOnComputer(ph.uri)) OnComputerBadge()
             }
         }
         AnimatedVisibility(chrome && current != null && !secure && current?.video != true, Modifier.align(Alignment.BottomCenter), enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut() + slideOutVertically { it / 2 }) {
@@ -912,10 +915,14 @@ private fun SingleViewer(uri: Uri, mime: String?, onClose: () -> Unit, onEdit: (
         if (video) WonderVideo(uri, active = true, controls = chrome, onToggleControls = { chrome = it })
         else ZoomImage(ph, onTap = { chrome = !chrome }, onDismiss = onClose, onFade = { fade = 1f - it * .85f })
         AnimatedVisibility(chrome, Modifier.align(Alignment.TopCenter), enter = fadeIn(), exit = fadeOut()) {
-            ViewerTopBar(ph.name, null, onBack = onClose) {
-                HudButton(WonderIcons.Share, "Share", c, 44.dp) { context.share(uri, ph.mime) {} }
-                if (!video) HudButton(WonderIcons.Edit, "Edit", c, 44.dp) { onEdit() }
-                if (!video) HudButton(WonderIcons.Layers, "Studio", c, 44.dp) { onStudio() }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                ViewerTopBar(ph.name, null, onBack = onClose) {
+                    HudButton(WonderIcons.Share, "Share", c, 44.dp) { context.share(uri, ph.mime) {} }
+                    if (!video) HudButton(WonderIcons.Edit, "Edit", c, 44.dp) { onEdit() }
+                    if (!video) HudButton(WonderIcons.Layers, "Studio", c, 44.dp) { onStudio() }
+                }
+                // A picture on a computer (through Ripple) says so plainly: it is not saved on this phone.
+                if (isOnComputer(uri)) OnComputerBadge()
             }
         }
     }

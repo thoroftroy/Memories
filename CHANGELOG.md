@@ -1,5 +1,11 @@
 # Memories changelog
 
+## v0.10.2
+
+- **Photos and videos on your computer say so.** Anything opened from a computer through Ripple or Wayfinder shows a bright "On your computer, not on this phone" tag under the title, in the photo viewer and the video player, so it is never mistaken for something saved on the phone
+- **Clip mode uses far less battery with the screen off.** While the phone sleeps there is nothing new to keep, so the recorder stops encoding until the screen comes back on (it used to keep re-encoding the last picture several times a second the whole time). A clip being saved still finishes
+- Fixed a possible crash starting a screen recording or clip mode when the phone was busy: Android could close Memories if the recording notification came up a moment late. If Android refuses, it now says so instead
+
 ## v0.10.1
 
 - Saving an edited video keeps going while you use other apps, with the percentage in a notification. Before, Android paused the export soon after you switched away

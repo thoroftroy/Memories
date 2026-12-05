@@ -3,7 +3,7 @@
   "apps": {
     "wayfinder": "0.8.1",
     "packrat": "0.7.1",
-    "memories": "0.10.1",
+    "memories": "0.10.2",
     "melody": "0.2.4",
     "pages": "0.7.1",
     "gateway": "0.2.2",

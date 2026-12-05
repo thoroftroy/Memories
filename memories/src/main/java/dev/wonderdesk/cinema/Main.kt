@@ -586,6 +586,8 @@ private fun PlayerScreen(uri: Uri, title: String, onClose: () -> Unit, onEdit: (
                     IconButton(onClick = { MainActivity.enterPip(activity) }) { Icon(WonderIcons.Layers, "Picture in picture", tint = chrome.ink) }
                     IconButton(onClick = { sheet = "more" }) { Icon(WonderIcons.MoreVert, "More", tint = chrome.ink) }
                 }
+                // A video streaming from a computer through Ripple says so, so it isn't mistaken for one saved on the phone.
+                if (dev.wonderdesk.memories.isOnComputer(uri)) dev.wonderdesk.memories.OnComputerBadge(Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 70.dp))
                 // floating HUD controller
                 Column(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(horizontal = 16.dp, vertical = 14.dp).widthIn(max = 640.dp).fillMaxWidth()
                     .shadow(18.dp, RoundedCornerShape(chrome.radius + 6.dp)).clip(RoundedCornerShape(chrome.radius + 6.dp)).background(Brush.verticalGradient(chrome.hud))
