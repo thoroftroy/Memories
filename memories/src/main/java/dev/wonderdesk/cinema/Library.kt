@@ -61,6 +61,18 @@ object Videos {
         MediaMetadataRetriever().use { r -> r.setDataSource(c, uri); r.getFrameAtTime(atMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST) }
     }.getOrNull()
 
+    /**
+     * Small frames for a filmstrip, decoded straight at [width] pixels wide with one retriever. Decoding full frames and
+     * shrinking them used about 8 MB per 1080p frame (more for 4K), and with the player and the export running too
+     * that ran the editor out of memory.
+     */
+    fun strip(c: Context, uri: Uri, atMs: List<Long>, width: Int): List<Bitmap> = runCatching {
+        MediaMetadataRetriever().use { r ->
+            r.setDataSource(c, uri)
+            atMs.mapNotNull { t -> runCatching { r.getScaledFrameAtTime(t * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, width, width) }.getOrNull() }
+        }
+    }.getOrDefault(emptyList())
+
     /** Saves into Movies/Cinema or Pictures/Cinema through MediaStore and returns the new item's uri. */
     fun publish(c: Context, src: File, name: String, image: Boolean): Uri {
         val coll = if (image) MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) else MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)

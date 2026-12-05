@@ -732,7 +732,9 @@ private fun TrackSheet(player: ExoPlayer, onLoadSubs: () -> Unit, onDismiss: () 
 private fun EditorScreen(uri: Uri, title: String, onClose: () -> Unit) {
     val context = LocalContext.current
     val p = wonderPalette()
-    val player = remember { ExoPlayer.Builder(context).build().apply { prepare() } }
+    // Same capped buffer as the viewer: the default keeps up to 128 MB of video in the app's memory, which with the
+    // viewer still open behind and an export running ran the editor out of memory on high bitrate clips.
+    val player = remember { Streaming.builder(context, uri).build().apply { prepare() } }
     // Every video in the movie, and the pieces of them in the order they play. Cut pieces stay on the timeline, dimmed, and are skipped.
     class Src(val uri: Uri, val name: String, val dur: Long, val w: Int, val h: Int, val strip: List<android.graphics.Bitmap>)
     data class Seg(val src: Int, val start: Long, val end: Long, val keep: Boolean = true) { val len get() = end - start }
@@ -767,7 +769,7 @@ private fun EditorScreen(uri: Uri, title: String, onClose: () -> Unit) {
     val toastRef = remember { mutableStateOf<(String) -> Unit>({}) }
     suspend fun loadSrc(u: Uri, name: String): Src? {
         val info = withContext(Dispatchers.IO) { Videos.probe(context, u) } ?: return null
-        val frames = withContext(Dispatchers.IO) { (0 until 8).mapNotNull { i -> Videos.frame(context, u, info.first * i / 8)?.let { b -> android.graphics.Bitmap.createScaledBitmap(b, 160, (160f * b.height / b.width).toInt().coerceAtLeast(1), true) } } }
+        val frames = withContext(Dispatchers.IO) { Videos.strip(context, u, (0 until 8).map { i -> info.first * i / 8 }, 160) }
         return Src(u, name, info.first, info.second, info.third, frames)
     }
     val pickClip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
@@ -914,7 +916,7 @@ private fun EditorScreen(uri: Uri, title: String, onClose: () -> Unit) {
                         autoBusy = true
                         scope.launch {
                             val luma = withContext(Dispatchers.IO) {
-                                val pts = listOf(.15f, .5f, .85f).mapNotNull { f -> Videos.frame(context, srcs[0].uri, (srcs[0].dur * f).toLong()) }
+                                val pts = Videos.strip(context, srcs[0].uri, listOf(.15f, .5f, .85f).map { f -> (srcs[0].dur * f).toLong() }, 96)
                                 if (pts.isEmpty()) null else pts.map { b ->
                                     val sm = android.graphics.Bitmap.createScaledBitmap(b, 32, 32, true); var t = 0.0
                                     for (x in 0 until 32) for (y in 0 until 32) { val c = sm.getPixel(x, y); t += (0.2126 * android.graphics.Color.red(c) + 0.7152 * android.graphics.Color.green(c) + 0.0722 * android.graphics.Color.blue(c)) / 255.0 }
@@ -983,16 +985,20 @@ private fun EditorScreen(uri: Uri, title: String, onClose: () -> Unit) {
                 val spec = EditSpec(kept.map { Part(srcs[it.src].uri, it.start, it.end) }, mute, rotate, outH, bright, contrast, sat, warm, zoom, panX, panY, volume, speed, caption, music, musicVol, canvas)
                 val out = File(context.cacheDir, "edit.mp4")
                 progress = 0
+                // Keeps the export going while you use other apps (Android would otherwise pause it).
+                val app = context.applicationContext
+                WonderBusy.begin(app, "Saving edited video")
                 val poll = runCatching { Editor.export(context, spec, out) { r ->
+                    WonderBusy.end(app)
                     kotlinx.coroutines.MainScope().launch {
                         val saved = r.mapCatching { withContext(Dispatchers.IO) { Videos.publish(context, it, title.substringBeforeLast('.') + " (edited).mp4", image = false) } }
                         progress = null
                         toastRef.value(saved.fold({ "Saved to Movies/Cinema" }, { "Couldn't export: ${it.message}" }))
                     }
-                } }.getOrElse { toastRef.value(it.message ?: "Couldn't export"); progress = null; null }
-                if (poll != null) kotlinx.coroutines.MainScope().launch { while (progress != null) { progress = poll().takeIf { it >= 0 } ?: progress; delay(300) } }
+                } }.getOrElse { WonderBusy.end(app); toastRef.value(it.message ?: "Couldn't export"); progress = null; null }
+                if (poll != null) kotlinx.coroutines.MainScope().launch { while (progress != null) { progress = poll().takeIf { it >= 0 } ?: progress; progress?.let { pc -> WonderBusy.update(app, "$pc%", pc, 100) }; delay(300) } }
             }, Modifier.fillMaxWidth(), icon = WonderIcons.Save, kind = ButtonKind.Primary, enabled = progress == null && kept.isNotEmpty())
-            if (progress != null) WButton("Cancel export", { Editor.cancel(); progress = null }, kind = ButtonKind.Plain)
+            if (progress != null) WButton("Cancel export", { Editor.cancel(); WonderBusy.end(context.applicationContext); progress = null }, kind = ButtonKind.Plain)
         }
     }
 }

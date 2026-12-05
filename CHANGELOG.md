@@ -1,5 +1,10 @@
 # Memories changelog
 
+## v0.10.1
+
+- Saving an edited video keeps going while you use other apps, with the percentage in a notification. Before, Android paused the export soon after you switched away
+- Fixed the video editor closing when you saved a high quality video: its preview kept up to 128 MB of the video in memory, on top of the viewer behind it and the export. It now keeps at most 40 MB like the viewer does. The filmstrip and Auto enhance also read small frames instead of full-size ones, which is quicker
+
 ## v0.10.0
 
 - **No more running out of memory when swiping through videos.** Only the video you are looking at is loaded; the ones beside it show a still picture until you land on them, and each player holds far less video in memory. Tested with 40 back and forth swipes through long 1080p clips with memory staying flat

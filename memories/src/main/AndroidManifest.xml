@@ -16,6 +16,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <permission android:name="dev.wonderdesk.memories.CONTROL" android:protectionLevel="signature" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <application android:enableOnBackInvokedCallback="true" android:usesCleartextTraffic="true" android:label="Memories">
         <activity android:name=".MainActivity" android:exported="true" android:resizeableActivity="true" android:launchMode="singleTask">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
@@ -57,6 +58,7 @@
         </service>
         <receiver android:name=".PhotoWidget" android:exported="true" android:label="Memories photo frame"><intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter><meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_photowidget_info" /></receiver>
         <activity android:name=".PhotoWidgetSetup" android:exported="true" android:label="Widget settings"><intent-filter><action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" /></intent-filter></activity>
+        <service android:name="dev.wonderdesk.shared.WonderBusyService" android:exported="false" android:foregroundServiceType="dataSync" />
     </application>
     <queries><package android:name="dev.wonderdesk.wayfinder" /><package android:name="com.google.android.apps.photos" /></queries>
 </manifest>
