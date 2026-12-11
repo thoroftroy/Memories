@@ -1,4 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
@@ -58,6 +58,11 @@
         </service>
         <receiver android:name=".PhotoWidget" android:exported="true" android:label="Memories photo frame"><intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter><meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_photowidget_info" /></receiver>
         <activity android:name=".PhotoWidgetSetup" android:exported="true" android:label="Widget settings"><intent-filter><action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" /></intent-filter></activity>
+        <!-- The photo text reader would otherwise send usage reports to Google. With these parts removed nothing is sent; reading still works. -->
+        <service android:name="com.google.android.datatransport.runtime.backends.TransportBackendDiscovery" tools:node="remove" />
+        <service android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.JobInfoSchedulerService" tools:node="remove" />
+        <receiver android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.AlarmManagerSchedulerBroadcastReceiver" tools:node="remove" />
+        <provider android:name=".PhotoTextProvider" android:authorities="dev.wonderdesk.memories.text" android:exported="true" />
         <service android:name="dev.wonderdesk.shared.WonderBusyService" android:exported="false" android:foregroundServiceType="dataSync" />
     </application>
     <queries><package android:name="dev.wonderdesk.wayfinder" /><package android:name="com.google.android.apps.photos" /></queries>

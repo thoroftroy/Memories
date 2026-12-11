@@ -1,5 +1,12 @@
 # Memories changelog
 
+## v0.11.0
+
+- Search finds words in your photos: signs, receipts, menus, notes and screenshots. Memories reads the text on this phone (nothing is sent anywhere), a few photos at a time while it's open, and pauses on low battery or in battery saver. Settings has a switch and shows how far it has got
+- Details (ⓘ) on a photo shows the text found in it, ready to select or copy
+- Beacon can find photos by the words in them too
+- Double-tap a word in any text box to select it, like everywhere else on the phone. Before, a double tap only moved the cursor
+
 ## v0.10.2
 
 - **Photos and videos on your computer say so.** Anything opened from a computer through Ripple or Wayfinder shows a bright "On your computer, not on this phone" tag under the title, in the photo viewer and the video player, so it is never mistaken for something saved on the phone

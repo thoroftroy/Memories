@@ -30,4 +30,13 @@ dependencies {
     implementation("androidx.media3:media3-common:1.4.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
     implementation("androidx.media3:media3-exoplayer-dash:1.4.1")
+    // Reads text in photos so search can find it. The model ships inside the app: it works offline and needs no Google services.
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+}
+
+// The text reader in photos brings a native library per processor type. Old 32-bit Intel phones can't run Android 10, so
+// that copy is left out, and the libraries are stored compressed to keep the download small.
+android {
+    defaultConfig { ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") } }
+    packaging { jniLibs { useLegacyPackaging = true } }
 }

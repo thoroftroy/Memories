@@ -154,7 +154,7 @@ fun MemoriesApp() {
         val o = androidx.lifecycle.LifecycleEventObserver { _, e -> if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) { ok = granted(context); tick++ } }
         owner.lifecycle.addObserver(o); onDispose { owner.lifecycle.removeObserver(o) }
     }
-    LaunchedEffect(ok, tick) { if (ok) photos = withContext(Dispatchers.IO) { Gallery.all(context) } }
+    LaunchedEffect(ok, tick) { if (ok) photos = withContext(Dispatchers.IO) { Gallery.all(context) }.also { PhotoText.scan(context, it) } }
     val incoming by MainActivity.incoming
     LaunchedEffect(incoming) {
         val i = incoming ?: (context as ComponentActivity).intent
@@ -260,13 +260,14 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
     }
     val all = photos.orEmpty()
     LibraryPrefs.load(context)
+    val textHits by produceState(emptySet<Long>(), q, PhotoText.version) { value = if (q.trim().length < 2) emptySet() else withContext(Dispatchers.IO) { PhotoText.search(context, q) } }
     val base = when {
         album?.startsWith("ua:") == true -> userAlbums.find { "ua:" + it.id == album }.let { ua -> all.filter { ua != null && it.id in ua.ids } }
         album != null -> all.filter { it.album == album }
         tab == "favorites" -> all.filter { it.favorite }
         tab == "videos" -> all.filter { it.video }
         else -> all
-    }.filter { q.isBlank() || it.name.contains(q, true) || it.album.contains(q, true) || it.day.toString().contains(q) }.let { LibraryPrefs.sorted(it) }
+    }.filter { q.isBlank() || it.name.contains(q, true) || it.album.contains(q, true) || it.day.toString().contains(q) || it.id in textHits }.let { LibraryPrefs.sorted(it) }
     val sel = base.filter { it.id in selected }
     val startTab by Nav.startTab
     LaunchedEffect(startTab) { startTab?.let { tab = it; album = null; Nav.startTab.value = null } }
@@ -351,7 +352,7 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
         }
         if (photos == null) { LoadingPane("Reading your photos and videos", detail = "Looking through every folder on this phone"); return@WonderApp }
         Column(Modifier.fillMaxSize()) {
-            if (searching) SearchField(q, { q = it }, "Search names, albums or dates (2024-07)", Modifier.padding(16.dp, 10.dp, 16.dp, 6.dp))
+            if (searching) SearchField(q, { q = it }, "Names, dates or words in photos", Modifier.padding(16.dp, 10.dp, 16.dp, 6.dp))
             if (tab == "albums" && album == null) {
                 val albums = all.groupBy { it.album }.toList().sortedWith(compareByDescending<Pair<String, List<Photo>>> { it.first == "Camera" }.thenByDescending { it.second.size })
                 ScrollToTopOnReselect(albumState)
@@ -637,6 +638,14 @@ object LibraryPrefs {
         val context = LocalContext.current
         load(context)
         Panel(title = "Photos", footer = "Name and size sorts show one plain list with no date headings.") {
+            var readText by remember { mutableStateOf(PhotoText.enabled(context)) }
+            SwitchRow("Find text in photos", readText, { readText = it; context.prefs("memories").edit().putBoolean("readText", it).apply(); if (!it) PhotoText.clear(context) else Thread { PhotoText.scan(context, Gallery.all(context)) }.start() },
+                subtitle = if (!readText) "Search can find words in signs, receipts and screenshots. It's read on this phone and never sent anywhere"
+                    else if (PhotoText.running) "Reading text in photos: ${PhotoText.done} of ${PhotoText.total}. It pauses on low battery"
+                    else if (PhotoText.total > 0) "Text read in ${PhotoText.done} of ${PhotoText.total} photos. Search and Beacon can find it"
+                    else "Search and Beacon can find words in your photos. It's read on this phone and never sent anywhere",
+                icon = WonderIcons.Search, tint = Color(0xFF16A085))
+            PanelDivider()
             SwitchRow("On this day", onThisDay, { onThisDay = it; context.prefs("memories").edit().putBoolean("onThisDay", it).apply() }, subtitle = "Show pictures from this date in earlier years at the top of Photos", icon = WonderIcons.History, tint = Color(0xFF1E7FE8))
             PanelDivider()
             var cols by remember { mutableIntStateOf(context.prefs("memories").getInt("cols", 4)) }
@@ -875,10 +884,19 @@ private fun InfoDialog(ph: Photo, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val p = wonderPalette()
     var info by remember { mutableStateOf<Gallery.Info?>(null) }
-    LaunchedEffect(ph.uri) { info = withContext(Dispatchers.IO) { Gallery.info(context, ph) } }
+    var words by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(ph.uri) { info = withContext(Dispatchers.IO) { Gallery.info(context, ph) }; words = withContext(Dispatchers.IO) { PhotoText.textOf(context, ph.id) } }
     WonderDialog(onDismissRequest = onDismiss, title = { Text("Details") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             info?.rows?.forEach { (k, v) -> Row { Text(k, Modifier.width(90.dp), color = p.secondaryText); Text(v) } } ?: AquaProgress(null, Modifier.fillMaxWidth())
+            words?.let { w ->
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Text in this photo", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = p.secondaryText)
+                    TextButton(onClick = { context.getSystemService(android.content.ClipboardManager::class.java)?.setPrimaryClip(android.content.ClipData.newPlainText("Text", w)) }) { Text("Copy") }
+                }
+                androidx.compose.foundation.text.selection.SelectionContainer { Text(w.take(2000), style = MaterialTheme.typography.bodyMedium) }
+            }
             Spacer(Modifier.height(6.dp))
             Panel {
                 info?.lat?.let { lat -> ListRow("Show on map", icon = WonderIcons.LocationOn, tint = Color(0xFF2E9E44), onClick = { context.launchSafely(Intent(Intent.ACTION_VIEW, Uri.parse("geo:$lat,${info!!.lon}?q=$lat,${info!!.lon}"))) {} }); PanelDivider() }
