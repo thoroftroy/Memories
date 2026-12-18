@@ -54,6 +54,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import dev.wonderdesk.cinema.CinemaSettingsPanels
 import dev.wonderdesk.shared.*
@@ -132,6 +134,8 @@ private object Nav {
     val startTab = mutableStateOf<String?>(null)
     /** Bumped each time a new set of photos is opened, so the viewer starts fresh on it instead of keeping the last folder's page. */
     val session = mutableIntStateOf(0)
+    /** The words that were searched for when the photo was opened, to mark them in the picture. */
+    val marked = mutableStateOf("")
 }
 
 /** What other apps send to open a photo: VIEW from Files and chats, REVIEW from camera apps. */
@@ -211,7 +215,7 @@ fun MemoriesApp() {
         }
         return
     }
-    Library(photos, onOpen = { list, i -> Nav.session.intValue++; viewing = list to i }, refresh = { tick++ })
+    Library(photos, onOpen = { list, i -> Nav.marked.value = ""; Nav.session.intValue++; viewing = list to i }, refresh = { tick++ })
 }
 
 /* -------------------------------------------------------- library ------------------------------------------- */
@@ -226,6 +230,7 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
     var selected by remember { mutableStateOf(setOf<Long>()) }
     var q by rememberSaveable { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
+    var bestFirst by rememberSaveable { mutableStateOf(true) }
     var columns by rememberSaveable { mutableIntStateOf(context.prefs("memories").getInt("cols", 4)) }
     var moveTo by remember { mutableStateOf(false) }
     val toastRef = remember { mutableStateOf<(String) -> Unit>({}) }
@@ -260,14 +265,18 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
     }
     val all = photos.orEmpty()
     LibraryPrefs.load(context)
-    val textHits by produceState(emptySet<Long>(), q, PhotoText.version) { value = if (q.trim().length < 2) emptySet() else withContext(Dispatchers.IO) { PhotoText.search(context, q) } }
+    val textHits by produceState(emptyMap<Long, PhotoText.Found>(), q, PhotoText.version, photos) {
+        if (q.trim().length < 2) { value = emptyMap(); return@produceState }
+        delay(120) // a letter typed right after this one starts over
+        value = withContext(Dispatchers.IO) { val by = all.associateBy { it.id }; PhotoText.search(context, q) { id -> by[id]?.let { "${it.name} ${it.album} ${it.day} ${it.day.month} ${it.day.dayOfWeek}" }.orEmpty() } }
+    }
     val base = when {
         album?.startsWith("ua:") == true -> userAlbums.find { "ua:" + it.id == album }.let { ua -> all.filter { ua != null && it.id in ua.ids } }
         album != null -> all.filter { it.album == album }
         tab == "favorites" -> all.filter { it.favorite }
         tab == "videos" -> all.filter { it.video }
         else -> all
-    }.filter { q.isBlank() || it.name.contains(q, true) || it.album.contains(q, true) || it.day.toString().contains(q) || it.id in textHits }.let { LibraryPrefs.sorted(it) }
+    }.filter { q.isBlank() || it.name.contains(q, true) || it.album.contains(q, true) || it.day.toString().contains(q) || it.id in textHits }.let { l -> LibraryPrefs.sorted(l).let { s -> if (bestFirst && q.isNotBlank()) s.sortedByDescending { textHits[it.id]?.score ?: 1 } else s } }
     val sel = base.filter { it.id in selected }
     val startTab by Nav.startTab
     LaunchedEffect(startTab) { startTab?.let { tab = it; album = null; Nav.startTab.value = null } }
@@ -352,7 +361,13 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
         }
         if (photos == null) { LoadingPane("Reading your photos and videos", detail = "Looking through every folder on this phone"); return@WonderApp }
         Column(Modifier.fillMaxSize()) {
-            if (searching) SearchField(q, { q = it }, "Names, dates or words in photos", Modifier.padding(16.dp, 10.dp, 16.dp, 6.dp))
+            if (searching) {
+                // Opening the search puts the cursor in it, with the keyboard up.
+                val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+                LaunchedEffect(Unit) { if (q.isEmpty()) runCatching { focus.requestFocus() } }
+                SearchField(q, { q = it }, "Words in photos, names, dates", Modifier.padding(16.dp, 10.dp, 16.dp, 6.dp).focusRequester(focus))
+            }
+            if (searching && tab != "albums") SearchStatus(q, base.size, base.count { it.id in textHits }, bestFirst) { bestFirst = it }
             if (tab == "albums" && album == null) {
                 val albums = all.groupBy { it.album }.toList().sortedWith(compareByDescending<Pair<String, List<Photo>>> { it.first == "Camera" }.thenByDescending { it.second.size })
                 ScrollToTopOnReselect(albumState)
@@ -387,7 +402,7 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
                 }
                 return@Column
             }
-            if (base.isEmpty()) { EmptyState(if (q.isNotBlank()) "No matches" else if (tab == "favorites") "No favourites yet" else "Nothing here", if (tab == "favorites") "Tap the heart on any photo to keep it here." else "Photos you take or save appear here.", icon = WonderIcons.PhotoLibrary); return@Column }
+            if (base.isEmpty()) { EmptyState(if (q.isNotBlank()) "No matches" else if (tab == "favorites") "No favourites yet" else "Nothing here", if (q.isNotBlank()) (if (PhotoText.busy()) "Photos are still being read. Matches appear here as they are found." else "Nothing with those words in its text, name, album or date.") else if (tab == "favorites") "Tap the heart on any photo to keep it here." else "Photos you take or save appear here.", icon = WonderIcons.PhotoLibrary); return@Column }
             val plain = LibraryPrefs.plain
             val groups = remember(base, plain) { if (plain) mapOf(LocalDate.EPOCH to base) else base.groupBy { it.day } }
             // The size you pick is for portrait; landscape and tablets fit more of the same size across.
@@ -457,14 +472,15 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
                             items(list, key = { it.id }) { ph ->
                                 val isSel = ph.id in selected
                                 val sc by androidx.compose.animation.core.animateFloatAsState(if (isSel) .86f else 1f, label = "sel")
-                                Box(Modifier.aspectRatio(1f).combinedClickable(onClick = { if (selected.isNotEmpty()) selected = if (isSel) selected - ph.id else selected + ph.id else onOpen(base, base.indexOf(ph)) },
+                                Box(Modifier.aspectRatio(1f).combinedClickable(onClick = { if (selected.isNotEmpty()) selected = if (isSel) selected - ph.id else selected + ph.id else { onOpen(base, base.indexOf(ph)); if (textHits.isNotEmpty()) Nav.marked.value = q } },
                                     onLongClick = { selected = selected + ph.id })) {
                                     Thumb(ph, Modifier.fillMaxSize().graphicsLayer { scaleX = sc; scaleY = sc }.clip(RoundedCornerShape(if (isSel) 8.dp else 0.dp)))
                                     if (ph.video) Row(Modifier.align(Alignment.BottomEnd).padding(4.dp).clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha = .35f)).padding(horizontal = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Icon(WonderIcons.PlayArrow, null, tint = Color.White, modifier = Modifier.size(14.dp))
                                         Text(time(ph.duration), color = Color.White, style = MaterialTheme.typography.labelSmall)
                                     }
-                                    if (ph.favorite) Icon(WonderIcons.Favorite, null, Modifier.align(Alignment.BottomStart).padding(4.dp).size(14.dp), tint = Color.White)
+                                    textHits[ph.id]?.let { f -> Snippet(f.snippet, q, Modifier.align(Alignment.BottomCenter)) }
+                                    if (ph.favorite && ph.id !in textHits) Icon(WonderIcons.Favorite, null, Modifier.align(Alignment.BottomStart).padding(4.dp).size(14.dp), tint = Color.White)
                                     if (selected.isNotEmpty()) Box(Modifier.align(Alignment.TopStart).padding(6.dp).size(22.dp).clip(CircleShape).background(if (isSel) p.accent else Color.Black.copy(alpha = .3f)).border(2.dp, Color.White, CircleShape),
                                         contentAlignment = Alignment.Center) { if (isSel) Icon(WonderIcons.Check, null, tint = Color.White, modifier = Modifier.size(14.dp)) }
                                 }
@@ -641,9 +657,7 @@ object LibraryPrefs {
             var readText by remember { mutableStateOf(PhotoText.enabled(context)) }
             SwitchRow("Find text in photos", readText, { readText = it; context.prefs("memories").edit().putBoolean("readText", it).apply(); if (!it) PhotoText.clear(context) else Thread { PhotoText.scan(context, Gallery.all(context)) }.start() },
                 subtitle = if (!readText) "Search can find words in signs, receipts and screenshots. It's read on this phone and never sent anywhere"
-                    else if (PhotoText.running) "Reading text in photos: ${PhotoText.done} of ${PhotoText.total}. It pauses on low battery"
-                    else if (PhotoText.total > 0) "Text read in ${PhotoText.done} of ${PhotoText.total} photos. Search and Beacon can find it"
-                    else "Search and Beacon can find words in your photos. It's read on this phone and never sent anywhere",
+                    else PhotoText.progress() ?: "Search and Beacon can find words in your photos. It's read on this phone and never sent anywhere",
                 icon = WonderIcons.Search, tint = Color(0xFF16A085))
             PanelDivider()
             SwitchRow("On this day", onThisDay, { onThisDay = it; context.prefs("memories").edit().putBoolean("onThisDay", it).apply() }, subtitle = "Show pictures from this date in earlier years at the top of Photos", icon = WonderIcons.History, tint = Color(0xFF1E7FE8))
@@ -798,6 +812,7 @@ private fun Viewer(list: List<Photo>, start: Int, onClose: () -> Unit, onEdit: (
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
             ViewerTopBar(if (ph.taken <= 0L) ph.name else dayLabel(ph.day),
                 if (ph.taken <= 0L) counter else java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(ph.taken)) + " · " + ph.album + (if (counter.isNotEmpty()) " · $counter" else ""), onBack = onClose) {
+                if (Nav.marked.value.isNotBlank() && !ph.video) HudButton(WonderIcons.Search, "Stop marking the words you searched for", c, 44.dp, tint = c.accent) { Nav.marked.value = "" }
                 if (!ph.video) HudButton(WonderIcons.Slideshow, if (slideshow) "Stop slideshow" else "Slideshow", c, 44.dp, tint = if (slideshow) c.accent else c.ink) { slideshow = !slideshow; chrome = !slideshow }
                 if (ph.video && !secure) {
                     HudButton(if (isFav(ph)) WonderIcons.Favorite else WonderIcons.FavoriteBorder, "Favourite", c, 44.dp, tint = if (isFav(ph)) c.accent else c.ink) { favourite(ph) }
@@ -846,6 +861,49 @@ private fun Filmstrip(items: List<Photo>, current: Int, onPick: (Int) -> Unit) {
     }
 }
 
+/** A copy of the picture, slightly dimmed, with the found words bright and outlined in yellow. */
+private fun markWords(src: Bitmap, words: List<PhotoText.Word>): Bitmap? = runCatching {
+    val out = src.copy(Bitmap.Config.ARGB_8888, true); val c = android.graphics.Canvas(out)
+    val w = out.width.toFloat(); val h = out.height.toFloat(); val pad = maxOf(w, h) * .004f
+    val holes = android.graphics.Path().apply { fillType = android.graphics.Path.FillType.EVEN_ODD; addRect(0f, 0f, w, h, android.graphics.Path.Direction.CW) }
+    val boxes = words.map { android.graphics.RectF(it.l * w - pad, it.t * h - pad, it.r * w + pad, it.b * h + pad) }
+    boxes.forEach { holes.addRoundRect(it, pad * 1.5f, pad * 1.5f, android.graphics.Path.Direction.CW) }
+    c.drawPath(holes, android.graphics.Paint().apply { color = 0x59000000 })
+    val line = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { style = android.graphics.Paint.Style.STROKE; strokeWidth = pad * .9f; color = 0xFFFFD60A.toInt() }
+    boxes.forEach { c.drawRoundRect(it, pad * 1.5f, pad * 1.5f, line) }
+    out
+}.getOrNull()
+
+/** Under the search box: what was found, how, and how much of the library can be searched by text so far. */
+@Composable
+private fun SearchStatus(q: String, count: Int, byText: Int, best: Boolean, onBest: (Boolean) -> Unit) {
+    val p = wonderPalette(); val context = LocalContext.current
+    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp).padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (q.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("$count found" + if (byText > 0) " · $byText by the words in them" else "", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = p.text)
+            Chip(if (best) "Best match first" else "In date order", best, { onBest(!best) })
+        }
+        Text(if (!PhotoText.enabled(context)) "Text in photos is not searched. Turn on Find text in photos in Settings" else PhotoText.progress() ?: "Looking for photos whose text hasn't been read yet",
+            style = MaterialTheme.typography.bodySmall, color = p.secondaryText, maxLines = 2)
+        if (PhotoText.running && PhotoText.total > 0) AquaProgress(PhotoText.done.toFloat() / PhotoText.total, Modifier.fillMaxWidth())
+    }
+}
+
+/** The line of text that matched, over the bottom of its thumbnail, with the searched words in yellow. */
+@Composable
+private fun Snippet(text: String, q: String, modifier: Modifier) {
+    val marked = remember(text, q) {
+        val qs = TextMatch.words(q)
+        androidx.compose.ui.text.buildAnnotatedString {
+            text.split(' ').forEachIndexed { i, w ->
+                if (i > 0) append(' ')
+                if (TextMatch.words(w).any { x -> qs.any { TextMatch.score(it, x) > 0 } }) { pushStyle(androidx.compose.ui.text.SpanStyle(color = Color(0xFFFFD60A), fontWeight = FontWeight.Bold)); append(w); pop() } else append(w)
+            }
+        }
+    }
+    Text(marked, modifier.fillMaxWidth().background(Color.Black.copy(alpha = .6f)).padding(4.dp, 2.dp), color = Color.White, fontSize = 10.sp, lineHeight = 12.sp, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+}
+
 @Composable
 private fun ZoomImage(ph: Photo, onTap: () -> Unit, onDismiss: (() -> Unit)? = null, onFade: (Float) -> Unit = {}) {
     val context = LocalContext.current
@@ -864,7 +922,10 @@ private fun ZoomImage(ph: Photo, onTap: () -> Unit, onDismiss: (() -> Unit)? = n
             sharpening = false
         }
     }
-    val img = remember(bmp) { bmp?.asImageBitmap() }
+    // The searched words, marked in the picture itself so the marks zoom and move with it.
+    val places by produceState(emptyList<PhotoText.Word>(), ph.id, Nav.marked.value) { value = if (Nav.marked.value.isBlank()) emptyList() else withContext(Dispatchers.IO) { PhotoText.places(context, ph.id, Nav.marked.value) } }
+    val marked by produceState<Bitmap?>(null, bmp, places) { val b = bmp; value = if (b == null || places.isEmpty()) null else withContext(Dispatchers.Default) { markWords(b, places) } }
+    val img = remember(bmp, marked) { (marked ?: bmp)?.asImageBitmap() }
     if (img == null) {
         val (r, t) = prog ?: (0L to -1L)
         val speed = (r * 1000f / (System.currentTimeMillis() - started).coerceAtLeast(1)).toLong()

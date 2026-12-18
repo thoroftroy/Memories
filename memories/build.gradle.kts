@@ -23,6 +23,7 @@ afterEvaluate {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.exifinterface:exifinterface:1.3.6")
     // The video editor, network streams (HLS and DASH) and playback that came from Cinema.
     implementation("androidx.media3:media3-transformer:1.4.1")

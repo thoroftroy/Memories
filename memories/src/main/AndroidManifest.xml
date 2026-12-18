@@ -63,6 +63,7 @@
         <service android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.JobInfoSchedulerService" tools:node="remove" />
         <receiver android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.AlarmManagerSchedulerBroadcastReceiver" tools:node="remove" />
         <provider android:name=".PhotoTextProvider" android:authorities="dev.wonderdesk.memories.text" android:exported="true" />
+        <service android:name=".PhotoTextJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name="dev.wonderdesk.shared.WonderBusyService" android:exported="false" android:foregroundServiceType="dataSync" />
     </application>
     <queries><package android:name="dev.wonderdesk.wayfinder" /><package android:name="com.google.android.apps.photos" /></queries>

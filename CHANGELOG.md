@@ -1,5 +1,15 @@
 # Memories changelog
 
+## v0.12.0
+
+- Opening the search puts the cursor in the box with the keyboard up, and new matches appear within a couple of seconds while photos are still being read
+- Pinching a photo works even when your first finger had already started to move it sideways, and a quick flick up or down closes it. The video seek bar always jumps to the right place, also right after a video opens
+- **Search marks the words in the photo.** Open a photo you found by its text and the words are outlined, with the rest dimmed. The marks zoom with the picture, and the magnifier button at the top hides them. In the list, each photo shows the line that matched
+- **It finds much more text.** Big photos are now read in full size parts as well as whole, so small print is no longer lost. All photos are read again for this, in the background; what was read before stays searchable meanwhile
+- **It forgives reading mistakes.** Letters that look alike (0 and O, 1 and l, 5 and S, rn and m), accents and a wrong letter in a longer word no longer hide a photo. You can mix text with an album, month or file name, like "receipt december"
+- Best matches come first, or switch to date order. The search says how many photos have been read, which one is being read now and why it is paused
+- Photos that haven't been read yet are finished while the phone charges and isn't being used. Before, they were only read while Memories was open
+
 ## v0.11.0
 
 - Search finds words in your photos: signs, receipts, menus, notes and screenshots. Memories reads the text on this phone (nothing is sent anywhere), a few photos at a time while it's open, and pauses on low battery or in battery saver. Settings has a switch and shows how far it has got
