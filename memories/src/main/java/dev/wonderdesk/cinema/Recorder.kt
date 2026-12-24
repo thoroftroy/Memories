@@ -94,6 +94,8 @@ class ScreenCapture(
     private val ctx: Context,
     private val projection: MediaProjection,
     private val cfg: CaptureConfig,
+    /** The recording broke off by itself (the encoder or the storage gave up). */
+    private val onBroken: (String) -> Unit = {},
 ) {
     private val lock = Any()
     private val ring = ArrayDeque<Sample>()
@@ -241,7 +243,10 @@ class ScreenCapture(
             while (running) {
                 if (drainOnce(codec, video, info, 10_000)) break
             }
-        } catch (_: Exception) { }
+        } catch (e: Exception) {
+            // Without the picture nothing is being recorded any more: say so instead of looking busy for ever.
+            if (running && video) onBroken("Android's video encoder stopped")
+        }
     }
 
     /** Pulls every finished piece out of a codec. Returns true when the stream has ended. */
@@ -328,6 +333,7 @@ class ScreenCapture(
 
     private fun startMuxerIfReady() {
         if (!wantRecording || recording) return
+        // What Clip promises is shown at once, also in the moment before the encoder has said what its picture looks like.
         val vf = vFormat ?: return
         if (cfg.audio != 0 && aFormat == null && !audioFailed) return
         val f = File(ctx.cacheDir, "rec-${System.currentTimeMillis()}.mp4")
@@ -360,7 +366,9 @@ class ScreenCapture(
         val info = MediaCodec.BufferInfo()
         info.set(0, s.data.size, s.ptsUs - base, if (s.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
         runCatching { m.writeSampleData(track, ByteBuffer.wrap(s.data), info) }
+            .onSuccess { misses = 0 }.onFailure { if (++misses == 30) onBroken("The file couldn't be written. Is the phone full?") }
     }
+    private var misses = 0
 
     /** Closes the current file and returns it. In clip mode the buffer starts filling again. */
     fun endRecording(): File? = synchronized(lock) {
@@ -380,6 +388,7 @@ class ScreenCapture(
         runCatching { vThread?.join(1500) }
         runCatching { aThread?.join(1500) }
         val f = endRecording()
+        RecorderState.writing = false
         runCatching { display?.release() }
         runCatching { surface?.release() }
         runCatching { venc?.stop() }; runCatching { venc?.release() }
@@ -395,23 +404,31 @@ class RecorderService : Service() {
     private var capture: ScreenCapture? = null
     private var projection: MediaProjection? = null
     private var cfg = CaptureConfig()
-    private val main = Handler(Looper.getMainLooper())
+    val main = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_START -> begin(intent)
-            ACTION_CLIP -> capture?.let { c -> if (!RecorderState.writing) { c.beginRecording(cfg.bufferSec); refreshNotice() } }
+        live = this
+        if (intent?.action == ACTION_START) begin(intent) else act(intent?.action)
+        return START_NOT_STICKY
+    }
+
+    /** A button was pressed, on whichever of the places that have them. Main thread. */
+    fun act(action: String?) {
+        // Asked to do something with nothing being recorded (Android had closed Memories): tell everyone the truth and go.
+        if (capture == null) { if (!RecorderState.savingNow) { RecorderState.running = false; RecorderState.writing = false; tellLauncher(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }; return }
+        when (action) {
+            ACTION_CLIP -> capture?.let { c -> if (cfg.clipMode && !RecorderState.writing) { c.beginRecording(cfg.bufferSec); RecorderState.startedAt = System.currentTimeMillis(); refreshNotice() } }
             ACTION_END_CLIP -> endClip()
             ACTION_SNAP -> snap()
             ACTION_STOP -> shutDown()
         }
-        return START_NOT_STICKY
     }
 
     private fun begin(intent: Intent) {
-        if (capture != null) return
+        // One at a time; whoever asked sees the one that is running.
+        if (capture != null) { tellLauncher(); return }
         cfg = CaptureConfig.load(this)
         val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or (if (cfg.audio == 1) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
         ensureChannel()
@@ -428,11 +445,11 @@ class RecorderService : Service() {
         proj.registerCallback(object : MediaProjection.Callback() { override fun onStop() { main.post { shutDown() } } }, main)
         projection = proj
         try {
-            val cap = ScreenCapture(this, proj, cfg)
+            val cap = ScreenCapture(this, proj, cfg) { why -> main.post { if (capture != null) { Toast.makeText(this, "Recording stopped: $why", Toast.LENGTH_LONG).show(); RecorderState.message = "Recording stopped: $why"; shutDown() } } }
             capture = cap
             cap.start()
         } catch (e: Exception) {
-            capture = null
+            capture?.let { c -> Thread { runCatching { c.stop() } }.start() }; capture = null
             fail("Could not start recording: ${e.message ?: e.javaClass.simpleName}"); return
         }
         RecorderState.running = true; RecorderState.clipMode = cfg.clipMode; RecorderState.startedAt = System.currentTimeMillis(); RecorderState.message = ""
@@ -471,16 +488,21 @@ class RecorderService : Service() {
     private fun shutDown() {
         val cap = capture
         capture = null
-        RecorderState.running = false; tellLauncher()
+        RecorderState.running = false; RecorderState.savingNow = cap != null; tellLauncher()
         if (cap == null) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); return }
-        RecorderState.savingNow = true
+        // Android's encoder can hang while closing. Whatever happens, the recorder is free again after a while.
+        main.postDelayed({ if (RecorderState.savingNow && capture == null) finish() }, 45_000)
         Thread {
             val f = runCatching { cap.stop() }.getOrNull()
             if (f != null) save(f, if (cfg.clipMode) "Clip" else "Screen recording", then = { finish() }) else main.post { RecorderState.savingNow = false; finish() }
         }.start()
     }
 
-    private fun finish() { RecorderState.savingNow = false; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+    private fun finish() {
+        // A new recording may have begun while the last one was being saved: that one keeps the service.
+        RecorderState.savingNow = false; if (capture != null) { tellLauncher(); return }
+        tellLauncher(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+    }
 
     private fun save(file: File, kind: String, then: () -> Unit) {
         Thread {
@@ -488,7 +510,7 @@ class RecorderService : Service() {
             val uri = runCatching { Videos.publish(this, file, name, false) }.getOrNull()
             file.delete()
             main.post {
-                if (uri != null) { RecorderState.saved++; RecorderState.lastSaved = uri; Toast.makeText(this, "$kind saved to Movies/Cinema", Toast.LENGTH_SHORT).show() }
+                if (uri != null) { RecorderState.saved++; RecorderState.lastSaved = uri; savedAt = System.currentTimeMillis(); tellLauncher(); Toast.makeText(this, "$kind saved to Movies/Cinema", Toast.LENGTH_SHORT).show() }
                 else Toast.makeText(this, "Couldn't save the recording", Toast.LENGTH_LONG).show()
                 then()
             }
@@ -521,21 +543,8 @@ class RecorderService : Service() {
         tellLauncher()
     }
 
-    /** The recording controls as a card on the floating button, the same buttons as the notification. */
-    private fun card() {
-        if (!RecorderState.running) { dev.wonderdesk.shared.WonderAssist.clear(this, "memories", "rec"); return }
-        fun pi(act: String, req: Int) = PendingIntent.getService(this, req, Intent(this, RecorderService::class.java).setAction(act), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val clip = RecorderState.clipMode
-        val acts = if (clip) { if (RecorderState.writing) listOf("Save clip" to pi(ACTION_END_CLIP, 31), "Turn off" to pi(ACTION_STOP, 32)) else listOf("Save last ${cfg.bufferSec} s" to pi(ACTION_SNAP, 34), "Start clip" to pi(ACTION_CLIP, 33), "Turn off" to pi(ACTION_STOP, 32)) } else listOf("Stop and save" to pi(ACTION_STOP, 32))
-        dev.wonderdesk.shared.WonderAssist.post(this, "memories", "rec", if (clip) (if (RecorderState.writing) "Saving a clip" else "Clip mode is on") else "Recording your screen",
-            if (clip) (if (RecorderState.writing) "Recording this clip. Tap Save clip when you have what you want" else "Tap Start clip to keep the last few seconds") else "Stop and save when you are done", acts, openRecordTab(), ongoing = true)
-    }
-
     /** Lets the Wonderdesk Launcher's floating button know what the recorder is doing, so it can hide itself from the recording and offer Clip and Stop. */
-    private fun tellLauncher() {
-        runCatching { card() }
-        runCatching { sendBroadcast(Intent(RecorderControl.STATE).setPackage("dev.wonderdesk.launcher").putExtra("running", RecorderState.running).putExtra("clip", RecorderState.clipMode).putExtra("writing", RecorderState.writing)) }
-    }
+    private fun tellLauncher() = RecorderControl.tell(this)
 
     private fun notice(): Notification {
         val b = NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_tile_record).setOngoing(true).setOnlyAlertOnce(true)
@@ -562,6 +571,7 @@ class RecorderService : Service() {
         screenWatch?.let { runCatching { unregisterReceiver(it) } }; screenWatch = null
         capture?.let { c -> Thread { runCatching { c.stop() } }.start() }
         capture = null
+        if (live === this) live = null
         RecorderState.running = false; RecorderState.writing = false; tellLauncher()
         super.onDestroy()
     }
@@ -607,7 +617,16 @@ class RecorderService : Service() {
             runCatching { c.startService(Intent(c, RecorderService::class.java).setAction(ACTION_START).putExtra("code", resultCode).putExtra("data", data)) }
                 .onFailure { RecorderState.message = "Android didn't let the recording start. Open Memories and try again." }
         }
-        fun send(c: Context, action: String) = c.startService(Intent(c, RecorderService::class.java).setAction(action))
+        /** The service while it runs, and when it last saved something. */
+        @Volatile var live: RecorderService? = null
+        @Volatile var savedAt = 0L
+
+        /** Presses one of the recorder's buttons. Straight to the running service: starting a service from the background can be refused. */
+        fun send(c: Context, action: String) {
+            val s = live
+            if (s != null) s.main.post { s.act(action) }
+            else { RecorderState.running = false; RecorderState.writing = false; RecorderControl.tell(c) }
+        }
     }
 }
 
@@ -619,12 +638,27 @@ object RecorderControl {
     /** Save the last N seconds right away (clip mode keeps going). */
     const val SNAP = "dev.wonderdesk.memories.CTL_SNAP"
     const val STOP = "dev.wonderdesk.memories.CTL_STOP"
+    /** Only asks what is going on. The answer is always sent, also when nothing is. */
+    const val ASK = "dev.wonderdesk.memories.CTL_ASK"
+
+    /** Tells the Launcher's floating button exactly what the recorder is doing now. */
+    fun tell(c: Context) {
+        val cfg = CaptureConfig.load(c)
+        runCatching { dev.wonderdesk.shared.WonderAssist.clear(c, "memories", "rec") }   // from versions that showed a card
+        runCatching {
+            c.sendBroadcast(Intent(STATE).setPackage("dev.wonderdesk.launcher").putExtra("running", RecorderState.running).putExtra("clip", if (RecorderState.running) RecorderState.clipMode else cfg.clipMode)
+                .putExtra("writing", RecorderState.running && RecorderState.writing).putExtra("saving", RecorderState.savingNow).putExtra("since", RecorderState.startedAt)
+                .putExtra("seconds", cfg.bufferSec).putExtra("savedAt", RecorderService.savedAt))
+        }
+    }
 }
 
 class RecorderControlReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
-        if (!RecorderState.running) return
+        // Not recording (or Android closed Memories in the middle of it): the Launcher may still think so. Tell it what is true.
+        if (!RecorderState.running || RecorderService.live == null) { RecorderState.running = false; RecorderState.writing = false; RecorderControl.tell(c); return }
         when (i.action) {
+            RecorderControl.ASK -> RecorderControl.tell(c)
             RecorderControl.CLIP -> RecorderService.send(c, RecorderService.ACTION_CLIP)
             RecorderControl.SAVE_CLIP -> RecorderService.send(c, RecorderService.ACTION_END_CLIP)
             RecorderControl.SNAP -> RecorderService.send(c, RecorderService.ACTION_SNAP)

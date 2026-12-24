@@ -278,6 +278,7 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
         else -> all
     }.filter { q.isBlank() || it.name.contains(q, true) || it.album.contains(q, true) || it.day.toString().contains(q) || it.id in textHits }.let { l -> LibraryPrefs.sorted(l).let { s -> if (bestFirst && q.isNotBlank()) s.sortedByDescending { textHits[it.id]?.score ?: 1 } else s } }
     val sel = base.filter { it.id in selected }
+    val toSafe = dev.wonderdesk.cinema.rememberSafeMover { selected = emptySet(); refresh() }
     val startTab by Nav.startTab
     LaunchedEffect(startTab) { startTab?.let { tab = it; album = null; Nav.startTab.value = null } }
     if (showTrash) { TrashScreen(onClose = { showTrash = false; refresh() }); return }
@@ -340,7 +341,7 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
                 if (tab != "videos" && tab != "record" && (tab != "albums" || album != null)) ToolbarButton(if (columns > 3) WonderIcons.ZoomIn else WonderIcons.ZoomOut, "Grid size", { columns = if (columns >= 6) 3 else columns + 1; context.prefs("memories").edit().putInt("cols", columns).apply() })
             }
         },
-        menu = if (selected.isNotEmpty()) listOf(WonderMenuItem("Select all", WonderIcons.SelectAll) { selected = base.map { it.id }.toSet() }) else listOf(
+        menu = if (selected.isNotEmpty()) listOf(WonderMenuItem("Move to Safe folder", WonderIcons.Lock) { toSafe(sel.map { it.uri }) }, WonderMenuItem("Select all", WonderIcons.SelectAll) { selected = base.map { it.id }.toSet() }) else listOf(
             *(if (album?.startsWith("ua:") == true) arrayOf(
                 WonderMenuItem("Rename album", WonderIcons.Edit) { renameAlbum = true },
                 WonderMenuItem("Delete album", WonderIcons.Delete) { UserAlbums.update(context, album!!.removePrefix("ua:")) { null }; userAlbums = UserAlbums.load(context); album = null; toastRef.value("Album deleted (the photos stay)") }
@@ -752,21 +753,28 @@ private fun Viewer(list: List<Photo>, start: Int, onClose: () -> Unit, onEdit: (
     var fade by remember { mutableFloatStateOf(1f) }
     var pending by remember { mutableStateOf<Pair<String, Photo>?>(null) }
     val current = items.getOrNull(pager.currentPage)
+    /** The photo is no longer in the gallery: show the next one. */
+    fun took(ph: Photo) {
+        val last = items.size <= 1
+        gone += ph.id
+        // The list is kept app-wide so a theme change returns to the same photo; take the deleted one out of it too,
+        // or leaving and coming back would reopen on a photo that no longer exists.
+        Nav.viewing.value = Nav.viewing.value?.let { (l, i) -> val nl = l.filter { it.id != ph.id }; if (nl.isEmpty()) null else nl to (if (i < 0) i else i.coerceIn(0, nl.lastIndex)) }
+        if (last) onClose()
+    }
     val sender = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
         val (what, ph) = pending ?: return@rememberLauncherForActivityResult
         pending = null
         if (r.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
         when (what) {
             "fav" -> favs[ph.id] = !(favs[ph.id] ?: ph.favorite)
-            "trash" -> {
-                val last = items.size <= 1
-                gone += ph.id
-                // The list is kept app-wide so a theme change returns to the same photo; take the deleted one out of it too,
-                // or leaving and coming back would reopen on a photo that no longer exists.
-                Nav.viewing.value = Nav.viewing.value?.let { (l, i) -> val nl = l.filter { it.id != ph.id }; if (nl.isEmpty()) null else nl to (if (i < 0) i else i.coerceIn(0, nl.lastIndex)) }
-                if (last) onClose()
-            }
+            "trash" -> took(ph)
         }
+    }
+    val toSafe = dev.wonderdesk.cinema.rememberSafeMover { _ -> current?.let { took(it) } }
+    fun hide(ph: Photo) {
+        val lu = Gallery.libraryUri(context, ph)
+        if (lu == null) android.widget.Toast.makeText(context, "This file isn't in your photo library, so it can't be moved from here", android.widget.Toast.LENGTH_LONG).show() else toSafe(listOf(lu))
     }
     fun isFav(ph: Photo) = favs[ph.id] ?: ph.favorite
     fun favourite(ph: Photo) {
@@ -818,6 +826,7 @@ private fun Viewer(list: List<Photo>, start: Int, onClose: () -> Unit, onEdit: (
                     HudButton(if (isFav(ph)) WonderIcons.Favorite else WonderIcons.FavoriteBorder, "Favourite", c, 44.dp, tint = if (isFav(ph)) c.accent else c.ink) { favourite(ph) }
                     HudButton(WonderIcons.Share, "Share", c, 44.dp) { context.share(ph.uri, ph.mime.ifBlank { "video/*" }) {} }
                     HudButton(WonderIcons.ContentCut, "Edit", c, 44.dp) { openVideoEditor(context, ph.uri) }
+                    if (!isOnComputer(ph.uri)) HudButton(WonderIcons.Lock, "Move to Safe folder", c, 44.dp) { hide(ph) }
                     HudButton(WonderIcons.Delete, "Delete", c, 44.dp, tint = Color(0xFFFF7A70)) { trash(ph) }
                 }
                 HudButton(WonderIcons.Info, "Details", c, 44.dp) { info = true }
@@ -835,6 +844,7 @@ private fun Viewer(list: List<Photo>, start: Int, onClose: () -> Unit, onEdit: (
                     if (!ph.video) ViewerAction(WonderIcons.Edit, "Edit") { onEdit(ph.uri) }
                     if (!ph.video) ViewerAction(WonderIcons.Layers, "Studio") { onStudio(ph.uri) }
                     else ViewerAction(WonderIcons.ContentCut, "Edit") { openVideoEditor(context, ph.uri) }
+                    if (!isOnComputer(ph.uri)) ViewerAction(WonderIcons.Lock, "Safe") { hide(ph) }
                     ViewerAction(WonderIcons.Delete, "Delete", danger = true) { trash(ph) }
                 }
             }

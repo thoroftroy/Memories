@@ -172,6 +172,16 @@ object Gallery {
         }.getOrNull()
     }
 
+    /** The gallery's own link for [u], if it is a photo or video in the gallery. */
+    fun libraryUriOf(c: Context, u: Uri): Uri? {
+        if (u.authority == MediaStore.AUTHORITY && u.pathSegments.getOrNull(1) != "picker" && runCatching { ContentUris.parseId(u) }.isSuccess) return u
+        val (name, size) = runCatching { c.contentResolver.query(u, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE), null, null, null)?.use { q -> if (q.moveToFirst()) q.getString(0) to q.getLong(1) else null } }.getOrNull() ?: return null
+        if (size <= 0) return null
+        return runCatching { c.contentResolver.query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.MediaColumns._ID), "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.SIZE}=?", arrayOf(name, size.toString()), null)?.use { q ->
+            if (q.count == 1 && q.moveToFirst()) ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, q.getLong(0)) else null } }.getOrNull()
+    }
+    fun forgetThumbs() = thumbs.evictAll()
+
     fun favoriteRequest(c: Context, uris: List<Uri>, fav: Boolean): PendingIntent = MediaStore.createFavoriteRequest(c.contentResolver, uris, fav)
     fun trashRequest(c: Context, uris: List<Uri>, trash: Boolean = true): PendingIntent = MediaStore.createTrashRequest(c.contentResolver, uris, trash)
     fun writeRequest(c: Context, uris: List<Uri>): PendingIntent = MediaStore.createWriteRequest(c.contentResolver, uris)

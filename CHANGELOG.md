@@ -1,5 +1,11 @@
 # Memories changelog
 
+## v0.13.0
+
+- **Move to Safe folder**, in the photo and video viewer, for a selection, and in the video library. Wayfinder (0.10.0) encrypts them and takes them out of the gallery
+- **The video editor can save over the original.** It checks the edited video first and puts the original back if anything goes wrong
+- **Fixed: recordings that couldn't be stopped.** The recorder always answers the floating button with what it is really doing, stops and says why when Android's encoder fails or the phone is full, and can't hang while saving
+
 ## v0.12.0
 
 - Opening the search puts the cursor in the box with the keyboard up, and new matches appear within a couple of seconds while photos are still being read

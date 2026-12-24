@@ -48,6 +48,8 @@ object Videos {
     fun thumb(c: Context, v: Video): Bitmap? = thumbs.get(v.id) ?: runCatching { c.contentResolver.loadThumbnail(v.uri, Size(384, 216), null) }.getOrNull()?.also { thumbs.put(v.id, it) }
 
     /** Length, width and height of a video, or null if it can't be read. */
+    /** Drops the kept picture of a video whose contents changed. */
+    fun forget(c: Context, uri: Uri) { runCatching { thumbs.remove(android.content.ContentUris.parseId(uri)) }; dev.wonderdesk.memories.Gallery.forgetThumbs() }
     fun probe(c: Context, uri: Uri): Triple<Long, Int, Int>? = runCatching {
         val r = android.media.MediaMetadataRetriever(); r.setDataSource(c, uri)
         val d = r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L

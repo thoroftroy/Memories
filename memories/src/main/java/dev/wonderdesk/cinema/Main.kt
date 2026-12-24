@@ -122,17 +122,21 @@ fun CinemaApp() {
     var playingItem by remember { mutableStateOf<Pair<Uri, String>?>(null) }
     var editing by remember { mutableStateOf<Pair<Uri, String>?>(null) }
     val scope = rememberCoroutineScope()
+    var fromList by remember { mutableStateOf(false) }
     val incoming by MainActivity.incoming
     LaunchedEffect(incoming) {
         val i = incoming ?: (context as ComponentActivity).intent
         MainActivity.incoming.value = null; (context as ComponentActivity).intent = Intent()
         i?.getStringExtra("tab")?.let { MainActivity.wantTab.value = it }
         val u = i?.data ?: return@LaunchedEffect
+        fromList = false
         if (i.action == Intent.ACTION_EDIT || i.action == "dev.wonderdesk.memories.EDIT") editing = u to context.displayName(u) else playingItem = u to context.displayName(u)
     }
+    // Opened from this window's own list: closing a video goes back to the list, not out of the app.
+    fun leave() { if (fromList) return; (context as? android.app.Activity)?.let { a -> if (a.isTaskRoot) a.finishAndRemoveTask() else a.finish() } }
     val p = playingItem; val e = editing
     when {
-        e != null -> EditorScreen(e.first, e.second, onClose = { editing = null; (context as? android.app.Activity)?.let { a -> if (a.isTaskRoot) a.finishAndRemoveTask() else a.finish() } })
+        e != null -> EditorScreen(e.first, e.second, onClose = { editing = null; leave() })
         p != null -> key(p.first) {
             // Next or previous video in the same folder, by name: episodes play in order.
             fun step(delta: Int, wholeLibrary: Boolean = false) {
@@ -145,9 +149,9 @@ fun CinemaApp() {
                     else if (delta != 0) android.widget.Toast.makeText(context, if (delta > 0) "That is the last video" else "That is the first video", android.widget.Toast.LENGTH_SHORT).show()
                 }
             }
-            PlayerScreen(p.first, p.second, onClose = { playingItem = null; (context as? android.app.Activity)?.let { a -> if (a.isTaskRoot) a.finishAndRemoveTask() else a.finish() } }, onEdit = { editing = p; playingItem = null }, onEnded = { step(1) }, onStep = { step(it, wholeLibrary = true) }, onDeleted = { playingItem = null; (context as? android.app.Activity)?.let { a -> if (a.isTaskRoot) a.finishAndRemoveTask() else a.finish() } })
+            PlayerScreen(p.first, p.second, onClose = { playingItem = null; leave() }, onEdit = { editing = p; playingItem = null }, onEnded = { step(1) }, onStep = { step(it, wholeLibrary = true) }, onDeleted = { playingItem = null; leave() })
         }
-        else -> StandaloneLibrary(onPlay = { playingItem = it.uri to it.title }, onEdit = { editing = it.uri to it.title })
+        else -> StandaloneLibrary(onPlay = { fromList = true; playingItem = it.uri to it.title }, onEdit = { fromList = true; editing = it.uri to it.title })
     }
 }
 
@@ -367,6 +371,7 @@ private fun Thumb(v: Video, modifier: Modifier) {
 
 @Composable
 private fun VideoCard(v: Video, onPlay: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
+    val toSafe = rememberSafeMover { CinemaBus.refresh.intValue++ }
     val context = LocalContext.current
     val p = wonderPalette()
     var menu by remember { mutableStateOf(false) }
@@ -383,6 +388,7 @@ private fun VideoCard(v: Video, onPlay: () -> Unit, onEdit: () -> Unit, onDelete
                     DropdownMenuItem({ Text("Play") }, { menu = false; onPlay() }, leadingIcon = { Icon(WonderIcons.PlayArrow, null) })
                     DropdownMenuItem({ Text("Edit or trim") }, { menu = false; onEdit() }, leadingIcon = { Icon(WonderIcons.ContentCut, null) })
                     DropdownMenuItem({ Text("Share") }, { menu = false; context.share(v.uri, "video/*") {} }, leadingIcon = { Icon(WonderIcons.Share, null) })
+                    DropdownMenuItem({ Text("Move to Safe folder") }, { menu = false; toSafe(listOf(v.uri)) }, leadingIcon = { Icon(WonderIcons.Lock, null) })
                     DropdownMenuItem({ Text("Delete", color = p.danger) }, { menu = false; onDelete() }, leadingIcon = { Icon(WonderIcons.Delete, null, tint = p.danger) })
                     DropdownMenuItem({ Text("Show in Wayfinder") }, { menu = false
                         val path = "/storage/emulated/0/" + v.path + v.title
@@ -978,7 +984,9 @@ private fun EditorScreen(uri: Uri, title: String, onClose: () -> Unit) {
                     Text("Smaller sizes are quicker to send.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText, modifier = Modifier.padding(top = 4.dp))
                 }
             }
-            WButton(if (progress != null) "Saving… ${progress!!.coerceAtLeast(0)}%" else "Save as new video", {
+            // The file in the gallery behind this video: only that one can be written over.
+            val original = remember(uri) { dev.wonderdesk.memories.Gallery.libraryUriOf(context, uri) }
+            fun save(over: android.net.Uri?) {
                 val first = srcs[kept.first().src]
                 val outH = listOf(null, 1080, 720, 480)[outSize]
                 val multi = kept.map { it.src }.distinct().size > 1
@@ -993,13 +1001,24 @@ private fun EditorScreen(uri: Uri, title: String, onClose: () -> Unit) {
                 val poll = runCatching { Editor.export(context, spec, out) { r ->
                     WonderBusy.end(app)
                     kotlinx.coroutines.MainScope().launch {
-                        val saved = r.mapCatching { withContext(Dispatchers.IO) { Videos.publish(context, it, title.substringBeforeLast('.') + " (edited).mp4", image = false) } }
+                        val saved = r.mapCatching { withContext(Dispatchers.IO) { if (over != null) Overwrite.replace(context, over, it) else Videos.publish(context, it, title.substringBeforeLast('.') + " (edited).mp4", image = false) } }
                         progress = null
-                        toastRef.value(saved.fold({ "Saved to Movies/Cinema" }, { "Couldn't export: ${it.message}" }))
+                        saved.onFailure { toastRef.value("Couldn't save: ${it.message}") }.onSuccess {
+                            if (over == null) toastRef.value("Saved to Movies/Cinema")
+                            else { Videos.forget(context, over); RecorderState.saved++; android.widget.Toast.makeText(app, "Saved over the original", android.widget.Toast.LENGTH_SHORT).show(); onClose() }
+                        }
                     }
                 } }.getOrElse { WonderBusy.end(app); toastRef.value(it.message ?: "Couldn't export"); progress = null; null }
                 if (poll != null) kotlinx.coroutines.MainScope().launch { while (progress != null) { progress = poll().takeIf { it >= 0 } ?: progress; progress?.let { pc -> WonderBusy.update(app, "$pc%", pc, 100) }; delay(300) } }
-            }, Modifier.fillMaxWidth(), icon = WonderIcons.Save, kind = ButtonKind.Primary, enabled = progress == null && kept.isNotEmpty())
+            }
+            var askOver by remember { mutableStateOf(false) }
+            val allow = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r -> if (r.resultCode == android.app.Activity.RESULT_OK) save(original) }
+            WButton(if (progress != null) "Saving… ${progress!!.coerceAtLeast(0)}%" else "Save as new video", { save(null) }, Modifier.fillMaxWidth(), icon = WonderIcons.Save, kind = ButtonKind.Primary, enabled = progress == null && kept.isNotEmpty())
+            if (original != null) WButton("Save over the original", { askOver = true }, Modifier.fillMaxWidth(), icon = WonderIcons.Edit, enabled = progress == null && kept.isNotEmpty())
+            if (askOver) ConfirmDialog("Save over the original?", "“$title” is replaced by the edited video. The parts you cut are gone for good.", "Save over it", onConfirm = {
+                if (Overwrite.allowed(context, original!!)) save(original)
+                else runCatching { allow.launch(androidx.activity.result.IntentSenderRequest.Builder(Overwrite.request(context, original)).build()) }.onFailure { toastRef.value("Android didn't allow writing to this file") }
+            }, onDismiss = { askOver = false }, danger = true)
             if (progress != null) WButton("Cancel export", { Editor.cancel(); WonderBusy.end(context.applicationContext); progress = null }, kind = ButtonKind.Plain)
         }
     }

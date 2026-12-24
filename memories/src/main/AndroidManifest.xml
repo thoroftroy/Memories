@@ -16,6 +16,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <permission android:name="dev.wonderdesk.memories.CONTROL" android:protectionLevel="signature" />
+    <uses-permission android:name="dev.wonderdesk.memories.CONTROL" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <application android:enableOnBackInvokedCallback="true" android:usesCleartextTraffic="true" android:label="Memories">
         <activity android:name=".MainActivity" android:exported="true" android:resizeableActivity="true" android:launchMode="singleTask">
@@ -44,7 +45,7 @@
             <intent-filter><action android:name="android.intent.action.EDIT" /><action android:name="dev.wonderdesk.memories.EDIT" /><category android:name="android.intent.category.DEFAULT" />
                 <data android:scheme="content" /><data android:mimeType="video/*" /></intent-filter>
         </activity>
-        <receiver android:name="dev.wonderdesk.cinema.RecorderControlReceiver" android:exported="true" android:permission="dev.wonderdesk.memories.CONTROL"><intent-filter><action android:name="dev.wonderdesk.memories.CTL_CLIP" /><action android:name="dev.wonderdesk.memories.CTL_SAVE_CLIP" /><action android:name="dev.wonderdesk.memories.CTL_SNAP" /><action android:name="dev.wonderdesk.memories.CTL_STOP" /></intent-filter></receiver>
+        <receiver android:name="dev.wonderdesk.cinema.RecorderControlReceiver" android:exported="true" android:permission="dev.wonderdesk.memories.CONTROL"><intent-filter><action android:name="dev.wonderdesk.memories.CTL_CLIP" /><action android:name="dev.wonderdesk.memories.CTL_SAVE_CLIP" /><action android:name="dev.wonderdesk.memories.CTL_SNAP" /><action android:name="dev.wonderdesk.memories.CTL_STOP" /><action android:name="dev.wonderdesk.memories.CTL_ASK" /></intent-filter></receiver>
         <service android:name="dev.wonderdesk.cinema.RecorderService" android:exported="false" android:foregroundServiceType="mediaProjection|microphone" />
         <activity android:name="dev.wonderdesk.cinema.RecordActivity" android:exported="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" android:excludeFromRecents="true" android:taskAffinity="" />
         <service android:name="dev.wonderdesk.cinema.RecordTile" android:exported="true" android:label="Record screen" android:icon="@drawable/ic_tile_record" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
