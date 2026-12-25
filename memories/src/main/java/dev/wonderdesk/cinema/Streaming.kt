@@ -25,13 +25,24 @@ object Streaming {
     /** Videos from a computer over Ripple, a network share or a web address, as opposed to files on this phone. */
     fun isRemote(uri: Uri): Boolean = when (uri.scheme) {
         "http", "https", "rtsp" -> true
-        "content" -> uri.authority?.let { it.startsWith("dev.wonderdesk.ripple") || it.startsWith("dev.wonderdesk.wayfinder") } == true
+        "content" -> uri.authority?.let { it.startsWith("dev.wonderdesk.ripple") || it.startsWith("dev.wonderdesk.wayfinder") } == true && !SafeLink.isSafe(uri)
         else -> false
     }
 
     private var cache: SimpleCache? = null
     private fun cache(c: Context): SimpleCache = cache ?: synchronized(this) {
         cache ?: SimpleCache(File(c.cacheDir, "stream"), LeastRecentlyUsedCacheEvictor(768L * 1024 * 1024), StandaloneDatabaseProvider(c.applicationContext)).also { cache = it }
+    }
+
+    /**
+     * Earlier versions took a video in the Safe folder for a far-away one, and so kept a readable copy of what was played in this cache and
+     * its name in the list of what you were watching. Removes both.
+     */
+    fun forgetSafe(c: Context) {
+        val old = c.getSharedPreferences("cinema-resume", Context.MODE_PRIVATE); val names = old.all.keys.filter { SafeLink.isSafe(Uri.parse(it)) }
+        if (names.isNotEmpty()) old.edit().apply { names.forEach { remove(it) } }.apply()
+        val done = c.getSharedPreferences("cinema", Context.MODE_PRIVATE); if (done.getBoolean("safeCacheCleared", false)) return
+        runCatching { if (File(c.cacheDir, "stream").isDirectory) cache(c).let { k -> k.keys.filter { SafeLink.isSafe(Uri.parse(it)) }.forEach { k.removeResource(it) } } }.onSuccess { done.edit().putBoolean("safeCacheCleared", true).apply() }
     }
 
     /** The measured speed of the connection to the video source, in bits per second (0 until known). */

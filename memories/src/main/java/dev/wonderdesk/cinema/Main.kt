@@ -122,6 +122,7 @@ fun CinemaApp() {
     var playingItem by remember { mutableStateOf<Pair<Uri, String>?>(null) }
     var editing by remember { mutableStateOf<Pair<Uri, String>?>(null) }
     val scope = rememberCoroutineScope()
+    LaunchedEffect(Unit) { withContext(Dispatchers.IO) { Streaming.forgetSafe(context) } }
     var fromList by remember { mutableStateOf(false) }
     val incoming by MainActivity.incoming
     LaunchedEffect(incoming) {
@@ -136,7 +137,7 @@ fun CinemaApp() {
     fun leave() { if (fromList) return; (context as? android.app.Activity)?.let { a -> if (a.isTaskRoot) a.finishAndRemoveTask() else a.finish() } }
     val p = playingItem; val e = editing
     when {
-        e != null -> EditorScreen(e.first, e.second, onClose = { editing = null; leave() })
+        e != null -> MovieEditor(e.first, e.second, onClose = { editing = null; leave() })
         p != null -> key(p.first) {
             // Next or previous video in the same folder, by name: episodes play in order.
             fun step(delta: Int, wholeLibrary: Boolean = false) {
@@ -384,7 +385,7 @@ private fun VideoCard(v: Video, onPlay: () -> Unit, onEdit: () -> Unit, onDelete
             }
             Box {
                 Icon(WonderIcons.MoreVert, "Options", Modifier.size(20.dp).clickable { menu = true }, tint = p.secondaryText)
-                DropdownMenu(menu, { menu = false }, Modifier.background(p.panel)) {
+                DropdownMenu(menu, { menu = false }, Modifier.background(p.panel)) { MenuBack { menu = false };
                     DropdownMenuItem({ Text("Play") }, { menu = false; onPlay() }, leadingIcon = { Icon(WonderIcons.PlayArrow, null) })
                     DropdownMenuItem({ Text("Edit or trim") }, { menu = false; onEdit() }, leadingIcon = { Icon(WonderIcons.ContentCut, null) })
                     DropdownMenuItem({ Text("Share") }, { menu = false; context.share(v.uri, "video/*") {} }, leadingIcon = { Icon(WonderIcons.Share, null) })
@@ -418,6 +419,7 @@ private fun PlayerScreen(uri: Uri, title: String, onClose: () -> Unit, onEdit: (
     var isPlaying by remember { mutableStateOf(true) }
     // What the player is waiting for, so it can be said out loud instead of leaving a black screen.
     val remote = remember(uri) { Streaming.isRemote(uri) }
+    SafeGuard(uri)
     var firstFrame by remember { mutableStateOf(false) }
     var stalled by remember { mutableStateOf(true) }          // buffering right now
     var aheadMs by remember { mutableLongStateOf(0L) }       // video already fetched beyond the picture
@@ -731,314 +733,6 @@ private fun TrackSheet(player: ExoPlayer, onLoadSubs: () -> Unit, onDismiss: () 
             }
         }
     }, confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } })
-}
-
-
-/* -------------------------------------------------------- editor -------------------------------------------- */
-
-@Composable
-private fun EditorScreen(uri: Uri, title: String, onClose: () -> Unit) {
-    val context = LocalContext.current
-    val p = wonderPalette()
-    // Same capped buffer as the viewer: the default keeps up to 128 MB of video in the app's memory, which with the
-    // viewer still open behind and an export running ran the editor out of memory on high bitrate clips.
-    val player = remember { Streaming.builder(context, uri).build().apply { prepare() } }
-    // Every video in the movie, and the pieces of them in the order they play. Cut pieces stay on the timeline, dimmed, and are skipped.
-    class Src(val uri: Uri, val name: String, val dur: Long, val w: Int, val h: Int, val strip: List<android.graphics.Bitmap>)
-    data class Seg(val src: Int, val start: Long, val end: Long, val keep: Boolean = true) { val len get() = end - start }
-    var srcs by remember { mutableStateOf<List<Src>>(emptyList()) }
-    var segs by remember { mutableStateOf<List<Seg>>(emptyList()) }
-    var selected by remember { mutableIntStateOf(-1) }
-    val undo = remember { ArrayDeque<List<Seg>>() }
-    fun change(n: List<Seg>) { undo.addLast(segs); if (undo.size > 40) undo.removeFirst(); segs = n }
-    var mute by remember { mutableStateOf(false) }
-    var rotate by remember { mutableIntStateOf(0) }
-    var outSize by remember { mutableIntStateOf(context.cInt("outSize", 0)) } // 0 original, 1 1080p, 2 720p, 3 480p
-    var bright by remember { mutableFloatStateOf(0f) }
-    var contrast by remember { mutableFloatStateOf(0f) }
-    var sat by remember { mutableFloatStateOf(0f) }
-    var warm by remember { mutableFloatStateOf(0f) }
-    var zoom by remember { mutableFloatStateOf(1f) }
-    var panX by remember { mutableFloatStateOf(0f) }
-    var panY by remember { mutableFloatStateOf(0f) }
-    var volume by remember { mutableFloatStateOf(1f) }
-    var speed by remember { mutableFloatStateOf(1f) }
-    var caption by remember { mutableStateOf("") }
-    var music by remember { mutableStateOf<Uri?>(null) }
-    var musicName by remember { mutableStateOf("") }
-    var musicVol by remember { mutableFloatStateOf(.8f) }
-    var autoBusy by remember { mutableStateOf(false) }
-    var addingClip by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-    val pickMusic = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) { music = u; musicName = context.displayName(u) } }
-    var progress by remember { mutableStateOf<Int?>(null) }
-    var pos by remember { mutableLongStateOf(0L) }          // position on the whole timeline
-    var playing by remember { mutableStateOf(false) }
-    val toastRef = remember { mutableStateOf<(String) -> Unit>({}) }
-    suspend fun loadSrc(u: Uri, name: String): Src? {
-        val info = withContext(Dispatchers.IO) { Videos.probe(context, u) } ?: return null
-        val frames = withContext(Dispatchers.IO) { Videos.strip(context, u, (0 until 8).map { i -> info.first * i / 8 }, 160) }
-        return Src(u, name, info.first, info.second, info.third, frames)
-    }
-    val pickClip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
-        if (u != null) scope.launch {
-            val name = context.displayName(u); addingClip = "Reading $name"
-            val s = loadSrc(u, name); addingClip = null
-            if (s == null || s.dur <= 0) { toastRef.value("Couldn't read that video"); return@launch }
-            srcs = srcs + s; change(segs + Seg(srcs.size - 1, 0, s.dur)); selected = segs.size - 1
-            toastRef.value("Added to the end of the movie")
-        }
-    }
-    DisposableEffect(Unit) { val l = object : Player.Listener { override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying } }; player.addListener(l); onDispose { player.release(); Editor.cancel() } }
-    // The preview shows colour, zoom, caption, speed and volume as you change them.
-    LaunchedEffect(bright, contrast, sat, warm, zoom, panX, panY, caption) {
-        delay(120)
-        runCatching { player.setVideoEffects(Editor.videoEffects(EditSpec(emptyList(), false, 0, null, bright, contrast, sat, warm, zoom, panX, panY, caption = caption), preview = true)) }
-    }
-    LaunchedEffect(speed, volume) { player.setPlaybackSpeed(speed); player.volume = volume.coerceAtMost(1f) }
-    LaunchedEffect(Unit) {
-        addingClip = "Reading the video"
-        val s = loadSrc(uri, title)
-        addingClip = null
-        if (s != null) { srcs = listOf(s); segs = listOf(Seg(0, 0, s.dur)) }
-    }
-    val total = segs.sumOf { it.len }
-    val kept = segs.filter { it.keep }
-    val keptMs = kept.sumOf { it.len }
-    fun segStart(i: Int) = segs.take(i).sumOf { it.len }
-    // The preview plays the kept pieces back to back, so cutting and reordering are what you hear and see.
-    fun seekGlobal(t: Long) {
-        var acc = 0L; var k = 0
-        for (sg in segs) {
-            if (t < acc + sg.len || sg === segs.last()) {
-                if (sg.keep) player.seekTo(k, (t - acc).coerceIn(0, sg.len)) else if (k < kept.size) player.seekTo(k, 0) else player.seekTo((kept.size - 1).coerceAtLeast(0), 0)
-                return
-            }
-            acc += sg.len; if (sg.keep) k++
-        }
-    }
-    LaunchedEffect(segs, srcs) {
-        if (srcs.isEmpty()) return@LaunchedEffect
-        val was = pos; val wasPlaying = player.isPlaying
-        player.setMediaItems(kept.map { sg -> MediaItem.Builder().setUri(srcs[sg.src].uri).setClippingConfiguration(MediaItem.ClippingConfiguration.Builder().setStartPositionMs(sg.start).setEndPositionMs(sg.end).build()).build() })
-        player.prepare(); if (kept.isNotEmpty()) seekGlobal(was); player.playWhenReady = wasPlaying
-    }
-    LaunchedEffect(Unit) {
-        while (true) {
-            val i = player.currentMediaItemIndex
-            if (kept.isNotEmpty() && i in kept.indices) {
-                var k = -1; var g = 0L
-                for (sg in segs) { if (sg.keep) { k++; if (k == i) break }; g += sg.len }
-                pos = g + player.currentPosition.coerceAtLeast(0)
-            }
-            delay(if (player.isPlaying) 50 else 200)
-        }
-    }
-    fun split() {
-        var acc = 0L
-        for ((i, sg) in segs.withIndex()) {
-            if (pos > acc + 150 && pos < acc + sg.len - 150) {
-                val at = sg.start + (pos - acc)
-                change(segs.toMutableList().apply { set(i, sg.copy(end = at)); add(i + 1, sg.copy(start = at)) }); selected = i + 1; return
-            }
-            acc += sg.len
-        }
-        toastRef.value("Move the playhead inside a part to split it")
-    }
-    fun move(by: Int) { val i = selected; val j = i + by; if (i < 0 || j !in segs.indices) return
-        change(segs.toMutableList().apply { val t = this[i]; this[i] = this[j]; this[j] = t }); selected = j }
-    WonderApp(appName = "Memories", about = ABOUT, title = "Edit video", subtitle = title, onBack = onClose,
-        actions = { ToolbarButton(WonderIcons.Undo, "Undo", { undo.removeLastOrNull()?.let { segs = it; selected = -1 } }, enabled = undo.isNotEmpty()) }) {
-        toastRef.value = LocalToast.current
-        if (srcs.isEmpty()) { LoadingPane(addingClip ?: "Reading the video", detail = "Getting the video ready for editing"); return@WonderApp }
-        Page {
-            Box(Modifier.fillMaxWidth().aspectRatio(16 / 9f).clip(RoundedCornerShape(10.dp)).background(Color.Black)) {
-                AndroidView({ PlayerView(it).apply { useController = false; this.player = player } }, Modifier.fillMaxSize().graphicsLayer { rotationZ = rotate.toFloat() })
-                RoundBtnSmall(if (playing) WonderIcons.Pause else WonderIcons.PlayArrow, Modifier.align(Alignment.Center)) {
-                    if (player.isPlaying) player.pause() else { if (player.playbackState == Player.STATE_ENDED) seekGlobal(0); player.play() }
-                }
-                Text(timeText(pos) + " / " + timeText(total), Modifier.align(Alignment.BottomEnd).padding(8.dp).clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha = .55f)).padding(6.dp, 2.dp), color = Color.White, style = MaterialTheme.typography.labelMedium)
-            }
-            addingClip?.let { LoadingPane(it, detail = "Getting the video ready for the timeline") }
-            Panel(title = "Timeline", footer = "Add as many videos as you like. Tap a part to select it, then Cut it, or move it earlier or later to change the order. Cut parts are skipped when you play and left out when you save.") {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // every part side by side, widths in proportion to length, with a draggable playhead
-                    Box(Modifier.fillMaxWidth().height(64.dp).clip(RoundedCornerShape(8.dp)).pointerInput(total, segs) {
-                        detectTapGestures { o -> if (total > 0) {
-                            val t = (o.x / size.width * total).toLong().coerceIn(0, total); seekGlobal(t); pos = t
-                            var acc = 0L; selected = segs.indexOfFirst { sg -> (t in acc until acc + sg.len).also { acc += sg.len } } } }
-                    }.pointerInput(total, segs) {
-                        detectHorizontalDragGestures { ch, _ -> if (total > 0) { val t = (ch.position.x / size.width * total).toLong().coerceIn(0, total); seekGlobal(t); pos = t } }
-                    }) {
-                        Row(Modifier.fillMaxSize()) {
-                            segs.forEach { sg ->
-                                val frames = srcs.getOrNull(sg.src)?.strip.orEmpty()
-                                Row(Modifier.weight(sg.len.coerceAtLeast(1).toFloat()).fillMaxHeight()) {
-                                    if (frames.isEmpty()) Box(Modifier.fillMaxSize().background(p.separator))
-                                    else { val d = srcs[sg.src].dur.coerceAtLeast(1); val n = 4
-                                        for (k in 0 until n) { val f = ((sg.start + sg.len * (2 * k + 1) / (2 * n)) * frames.size / d).toInt().coerceIn(0, frames.size - 1); Image(frames[f].asImageBitmap(), null, Modifier.weight(1f).fillMaxHeight(), contentScale = ContentScale.Crop) } }
-                                }
-                            }
-                        }
-                        Canvas(Modifier.fillMaxSize()) {
-                            if (total <= 0) return@Canvas
-                            var acc = 0L
-                            segs.forEachIndexed { i, sg ->
-                                val x0 = size.width * acc / total; val x1 = size.width * (acc + sg.len) / total; acc += sg.len
-                                if (!sg.keep) {
-                                    drawRect(Color.Black.copy(alpha = .62f), androidx.compose.ui.geometry.Offset(x0, 0f), androidx.compose.ui.geometry.Size(x1 - x0, size.height))
-                                    var x = x0; while (x < x1) { drawLine(Color(0xFFE5483C).copy(alpha = .8f), androidx.compose.ui.geometry.Offset(x, size.height), androidx.compose.ui.geometry.Offset((x + size.height).coerceAtMost(x1), 0f), 3f); x += 18f }
-                                }
-                                if (i == selected) drawRect(Color(0xFFFFD34D), androidx.compose.ui.geometry.Offset(x0 + 2, 2f), androidx.compose.ui.geometry.Size(x1 - x0 - 4, size.height - 4), style = androidx.compose.ui.graphics.drawscope.Stroke(5f))
-                                if (i > 0) drawLine(Color.White, androidx.compose.ui.geometry.Offset(x0, 0f), androidx.compose.ui.geometry.Offset(x0, size.height), 4f)
-                            }
-                            val px = size.width * pos / total
-                            drawLine(Color.White, androidx.compose.ui.geometry.Offset(px, 0f), androidx.compose.ui.geometry.Offset(px, size.height), 6f)
-                            drawCircle(Color.White, 9f, androidx.compose.ui.geometry.Offset(px, 9f))
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("${srcs.size} video${if (srcs.size == 1) "" else "s"} · ${segs.size} part${if (segs.size == 1) "" else "s"} · ${segs.count { !it.keep }} cut", style = MaterialTheme.typography.labelMedium, color = p.secondaryText)
-                        Spacer(Modifier.weight(1f))
-                        Text("New length " + timeText(keptMs), style = MaterialTheme.typography.labelMedium, color = p.accent)
-                    }
-                    segs.getOrNull(selected)?.let { sg -> Text("Selected: ${srcs[sg.src].name}, ${timeText(sg.start)} to ${timeText(sg.end)}", style = MaterialTheme.typography.bodySmall, color = p.secondaryText, maxLines = 1) }
-                    Row(Modifier.fillMaxWidth().scrollRow(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        WButton("Add video", { pickClip.launch(arrayOf("video/*")) }, icon = WonderIcons.Add, kind = ButtonKind.Primary)
-                        WButton("Split here", { split() }, icon = WonderIcons.ContentCut)
-                        val sel = segs.getOrNull(selected)
-                        WButton(if (sel?.keep == false) "Keep part" else "Cut part", { sel?.let { change(segs.toMutableList().apply { set(selected, it.copy(keep = !it.keep)) }) } ?: toastRef.value("Tap a part of the timeline first") },
-                            icon = if (sel?.keep == false) WonderIcons.Restore else WonderIcons.Delete, kind = if (sel?.keep == false) ButtonKind.Secondary else ButtonKind.Danger, enabled = sel != null)
-                        WButton("Move earlier", { move(-1) }, kind = ButtonKind.Secondary, enabled = selected > 0)
-                        WButton("Move later", { move(1) }, kind = ButtonKind.Secondary, enabled = selected in 0 until segs.size - 1)
-                        WButton("Remove part", { if (selected in segs.indices && segs.size > 1) { change(segs.toMutableList().apply { removeAt(selected) }); selected = -1 } else toastRef.value("Tap one of several parts first") }, kind = ButtonKind.Plain, enabled = selected >= 0 && segs.size > 1)
-                        WButton("Cut everything before", { if (pos > 0) { var acc = 0L; val n = segs.flatMap { sg -> val s0 = acc; acc += sg.len; if (pos > s0 && pos < s0 + sg.len) listOf(sg.copy(end = sg.start + (pos - s0), keep = false), sg.copy(start = sg.start + (pos - s0))) else listOf(if (s0 + sg.len <= pos) sg.copy(keep = false) else sg) }; change(n) } }, kind = ButtonKind.Plain)
-                        WButton("Cut everything after", { if (pos < total) { var acc = 0L; val n = segs.flatMap { sg -> val s0 = acc; acc += sg.len; if (pos > s0 && pos < s0 + sg.len) listOf(sg.copy(end = sg.start + (pos - s0)), sg.copy(start = sg.start + (pos - s0), keep = false)) else listOf(if (s0 >= pos) sg.copy(keep = false) else sg) }; change(n) } }, kind = ButtonKind.Plain)
-                        WButton("Reset", { change(srcs.mapIndexed { i, s -> Seg(i, 0, s.dur) }); selected = -1 }, kind = ButtonKind.Plain)
-                    }
-                }
-            }
-            Panel(title = "Look", footer = "Auto enhance measures your video and sets brightness, contrast and colour for you. Everything below shows live in the preview.") {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    WButton(if (autoBusy) "Measuring your video…" else "Auto enhance", {
-                        autoBusy = true
-                        scope.launch {
-                            val luma = withContext(Dispatchers.IO) {
-                                val pts = Videos.strip(context, srcs[0].uri, listOf(.15f, .5f, .85f).map { f -> (srcs[0].dur * f).toLong() }, 96)
-                                if (pts.isEmpty()) null else pts.map { b ->
-                                    val sm = android.graphics.Bitmap.createScaledBitmap(b, 32, 32, true); var t = 0.0
-                                    for (x in 0 until 32) for (y in 0 until 32) { val c = sm.getPixel(x, y); t += (0.2126 * android.graphics.Color.red(c) + 0.7152 * android.graphics.Color.green(c) + 0.0722 * android.graphics.Color.blue(c)) / 255.0 }
-                                    t / 1024
-                                }.average()
-                            }
-                            if (luma != null) { bright = ((.45 - luma) * .6).toFloat().coerceIn(-.25f, .25f); contrast = .12f; sat = .1f; warm = 0f; toastRef.value("Tuned for this video") }
-                            else toastRef.value("Couldn't read the video to measure it")
-                            autoBusy = false
-                        }
-                    }, icon = WonderIcons.Tune, enabled = !autoBusy && srcs.isNotEmpty())
-                    SliderRow("Brightness", bright, -.5f..0.5f, { bright = it }) { "%+d".format((it * 100).toInt()) }
-                    SliderRow("Contrast", contrast, -.5f..0.5f, { contrast = it }) { "%+d".format((it * 100).toInt()) }
-                    SliderRow("Colour", sat, -1f..1f, { sat = it }) { "%+d".format((it * 100).toInt()) }
-                    SliderRow("Warmth", warm, -1f..1f, { warm = it }) { "%+d".format((it * 100).toInt()) }
-                    WButton("Reset look", { bright = 0f; contrast = 0f; sat = 0f; warm = 0f }, kind = ButtonKind.Plain)
-                }
-            }
-            Panel(title = "Zoom and crop", footer = "Zoom in to cut away the edges, then move the picture to frame what matters.") {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    SliderRow("Zoom", zoom, 1f..4f, { zoom = it }) { "%.1fx".format(it) }
-                    if (zoom > 1.001f) {
-                        SliderRow("Left to right", panX, -1f..1f, { panX = it }) { "%+d".format((it * 100).toInt()) }
-                        SliderRow("Up and down", panY, -1f..1f, { panY = it }) { "%+d".format((it * 100).toInt()) }
-                    }
-                    WButton("Reset zoom", { zoom = 1f; panX = 0f; panY = 0f }, kind = ButtonKind.Plain)
-                }
-            }
-            Panel(title = "Sound and speed", footer = "Add music, a voiceover recorded in Echo, or a sound effect. It plays along the whole video, mixed under the original sound.") {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    SwitchRow("Remove the original sound", mute, { mute = it }, icon = WonderIcons.VolumeUp, tint = Color(0xFFE5483C), help = "Mutes the video's own audio so you can use your own.")
-                    SliderRow("Original volume", volume, 0f..2f, { volume = it }) { "${(it * 100).toInt()}%" }
-                    Text("Speed", style = MaterialTheme.typography.labelLarge)
-                    Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(.5f, .75f, 1f, 1.5f, 2f).forEach { v -> Chip(if (v == 1f) "Normal" else "${v}x", speed == v, { speed = v }) }
-                    }
-                    PanelDivider(inset = 0.dp)
-                    ListRow(if (music == null) "Add music, voiceover or sound" else musicName, subtitle = if (music == null) "Pick any audio file, such as a recording from Echo" else "Tap to choose another", icon = WonderIcons.Mic, tint = Color(0xFF2E9E44),
-                        onClick = { pickMusic.launch(arrayOf("audio/*")) })
-                    if (music != null) {
-                        SliderRow("Added sound volume", musicVol, 0f..1.5f, { musicVol = it }) { "${(it * 100).toInt()}%" }
-                        WButton("Remove added sound", { music = null; musicName = "" }, kind = ButtonKind.Plain)
-                    }
-                }
-            }
-            Panel(title = "Caption", footer = "Shows along the bottom for the whole video.") {
-                OutlinedTextField(caption, { caption = it.take(80) }, Modifier.fillMaxWidth().padding(12.dp), label = { Text("Text on the video") }, singleLine = true)
-            }
-            Panel(title = "Rotate and size") {
-                ListRow("Rotate", subtitle = if (rotate == 0) "Original" else "$rotate°", icon = WonderIcons.RotateRight, tint = Color(0xFF8E44AD), trailing = {
-                    Row { IconButton(onClick = { rotate = (rotate + 270) % 360 }) { Icon(WonderIcons.RotateLeft, "Rotate left") }; IconButton(onClick = { rotate = (rotate + 90) % 360 }) { Icon(WonderIcons.RotateRight, "Rotate right") } }
-                })
-                PanelDivider()
-                Column(Modifier.padding(12.dp)) {
-                    Text("Size", style = MaterialTheme.typography.titleSmall)
-                    Segmented(listOf("Original", "1080p", "720p", "480p"), outSize) { outSize = it }
-                    Text("Smaller sizes are quicker to send.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText, modifier = Modifier.padding(top = 4.dp))
-                }
-            }
-            // The file in the gallery behind this video: only that one can be written over.
-            val original = remember(uri) { dev.wonderdesk.memories.Gallery.libraryUriOf(context, uri) }
-            fun save(over: android.net.Uri?) {
-                val first = srcs[kept.first().src]
-                val outH = listOf(null, 1080, 720, 480)[outSize]
-                val multi = kept.map { it.src }.distinct().size > 1
-                val canvas = if (!multi) null else { val sw = if (rotate % 180 != 0) first.h else first.w; val sh = if (rotate % 180 != 0) first.w else first.h
-                    val h = (outH ?: sh) and 1.inv(); Pair(((sw.toLong() * h / sh.coerceAtLeast(1)).toInt()) and 1.inv(), h) }
-                val spec = EditSpec(kept.map { Part(srcs[it.src].uri, it.start, it.end) }, mute, rotate, outH, bright, contrast, sat, warm, zoom, panX, panY, volume, speed, caption, music, musicVol, canvas)
-                val out = File(context.cacheDir, "edit.mp4")
-                progress = 0
-                // Keeps the export going while you use other apps (Android would otherwise pause it).
-                val app = context.applicationContext
-                WonderBusy.begin(app, "Saving edited video")
-                val poll = runCatching { Editor.export(context, spec, out) { r ->
-                    WonderBusy.end(app)
-                    kotlinx.coroutines.MainScope().launch {
-                        val saved = r.mapCatching { withContext(Dispatchers.IO) { if (over != null) Overwrite.replace(context, over, it) else Videos.publish(context, it, title.substringBeforeLast('.') + " (edited).mp4", image = false) } }
-                        progress = null
-                        saved.onFailure { toastRef.value("Couldn't save: ${it.message}") }.onSuccess {
-                            if (over == null) toastRef.value("Saved to Movies/Cinema")
-                            else { Videos.forget(context, over); RecorderState.saved++; android.widget.Toast.makeText(app, "Saved over the original", android.widget.Toast.LENGTH_SHORT).show(); onClose() }
-                        }
-                    }
-                } }.getOrElse { WonderBusy.end(app); toastRef.value(it.message ?: "Couldn't export"); progress = null; null }
-                if (poll != null) kotlinx.coroutines.MainScope().launch { while (progress != null) { progress = poll().takeIf { it >= 0 } ?: progress; progress?.let { pc -> WonderBusy.update(app, "$pc%", pc, 100) }; delay(300) } }
-            }
-            var askOver by remember { mutableStateOf(false) }
-            val allow = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r -> if (r.resultCode == android.app.Activity.RESULT_OK) save(original) }
-            WButton(if (progress != null) "Saving… ${progress!!.coerceAtLeast(0)}%" else "Save as new video", { save(null) }, Modifier.fillMaxWidth(), icon = WonderIcons.Save, kind = ButtonKind.Primary, enabled = progress == null && kept.isNotEmpty())
-            if (original != null) WButton("Save over the original", { askOver = true }, Modifier.fillMaxWidth(), icon = WonderIcons.Edit, enabled = progress == null && kept.isNotEmpty())
-            if (askOver) ConfirmDialog("Save over the original?", "“$title” is replaced by the edited video. The parts you cut are gone for good.", "Save over it", onConfirm = {
-                if (Overwrite.allowed(context, original!!)) save(original)
-                else runCatching { allow.launch(androidx.activity.result.IntentSenderRequest.Builder(Overwrite.request(context, original)).build()) }.onFailure { toastRef.value("Android didn't allow writing to this file") }
-            }, onDismiss = { askOver = false }, danger = true)
-            if (progress != null) WButton("Cancel export", { Editor.cancel(); WonderBusy.end(context.applicationContext); progress = null }, kind = ButtonKind.Plain)
-        }
-    }
-}
-
-@Composable
-private fun SliderRow(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit, format: (Float) -> String) {
-    val p = wonderPalette()
-    Column {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(label, style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
-            Text(format(value), style = MaterialTheme.typography.labelMedium, color = p.accent)
-        }
-        Slider(value, onChange, valueRange = range)
-    }
-}
-
-@Composable
-private fun RoundBtnSmall(icon: androidx.compose.ui.graphics.vector.ImageVector, modifier: Modifier, onClick: () -> Unit) {
-    Box(modifier.size(56.dp).clip(CircleShape).background(Color.Black.copy(alpha = .5f)).clickable(onClick = onClick), contentAlignment = Alignment.Center) { Icon(icon, null, tint = Color.White, modifier = Modifier.size(32.dp)) }
 }
 
 

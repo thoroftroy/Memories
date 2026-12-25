@@ -284,14 +284,25 @@ fun StudioScreen(uri: android.net.Uri, onClose: () -> Unit) {
             }
         }
     }
+    val safe = remember(uri) { dev.wonderdesk.cinema.SafeLink.isSafe(uri) }
+    dev.wonderdesk.cinema.SafeGuard(uri)
+    fun saveSafe(replace: Boolean) {
+        val dd = d ?: return; saving = true
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { val out = dd.render(); dev.wonderdesk.cinema.SafeLink.save(context, uri, context.displayName(uri).substringBeforeLast('.') + (if (replace) "" else " (layers)") + if (png) ".png" else ".jpg", replace) { f ->
+                f.outputStream().use { o -> if (png) out.compress(Bitmap.CompressFormat.PNG, 100, o) else { val flat = Bitmap.createBitmap(out.width, out.height, Bitmap.Config.ARGB_8888); android.graphics.Canvas(flat).apply { drawColor(android.graphics.Color.WHITE); drawBitmap(out, 0f, 0f, null) }; flat.compress(Bitmap.CompressFormat.JPEG, 95, o) } } } } }
+            saving = false; r.onSuccess { toastRef.value("Saved in the Safe folder"); onClose() }.onFailure { toastRef.value(it.message ?: "Couldn't save") }
+        }
+    }
     if (textAsk && d != null) InputDialog("Add text", "What should it say?", confirm = "Add", onDismiss = { textAsk = false }) { t ->
         textAsk = false
         if (t.isNotBlank()) { d.snapshot(); val l = d.add(t.take(20).replace('\n', ' '), textLayerBitmap(t, color, d.h / 9f)); l.name = "Text: " + t.take(14) }
     }
     if (replaceAsk && d != null) AlertDialog(onDismissRequest = { replaceAsk = false }, title = { Text("Replace the original?") },
-        text = { Text("The original picture is overwritten with this edit. Android asks once more before it does. A copy is safer.") },
+        text = { Text(if (safe) "The original picture in the Safe folder is overwritten with this edit. A copy is safer." else "The original picture is overwritten with this edit. Android asks once more before it does. A copy is safer.") },
         confirmButton = { TextButton(onClick = {
             replaceAsk = false
+            if (safe) { saveSafe(true); return@TextButton }
             runCatching { writeGrant.launch(androidx.activity.result.IntentSenderRequest.Builder(Gallery.writeRequest(context, listOf(uri)).intentSender).build()) }
                 .onFailure { toastRef.value("This picture can't be replaced, save a copy instead") }
         }) { Text("Replace") } }, dismissButton = { TextButton(onClick = { replaceAsk = false }) { Text("Keep original") } })
@@ -300,6 +311,7 @@ fun StudioScreen(uri: android.net.Uri, onClose: () -> Unit) {
         ToolbarButton(WonderIcons.Undo, "Undo", { d?.undo() }, enabled = d != null && d.version >= 0 && d.undo.isNotEmpty())
         TextButton(enabled = d != null && !saving, onClick = {
             val dd = d ?: return@TextButton
+            if (safe) { saveSafe(false); return@TextButton }
             saving = true
             scope.launch {
                 val r = withContext(Dispatchers.Default) { runCatching {

@@ -1,5 +1,16 @@
 # Memories changelog
 
+## v0.14.0
+
+- **A new video editor** (reported 25 December). The picture stays in view while you work, and every change shows in it at once, also when the video is paused: brightness and the other sliders used to be applied late or not at all until you pressed play. What you see is what is saved, because both are drawn by the same code
+- **A real timeline**: it runs under a fixed playhead, pinch it for detail, tap a clip and pull its ends to trim, split anywhere, and delete, duplicate or move clips. Undo and redo for everything
+- **What was missing**: speed (0.25 to 4 times) and volume for each clip, rotate and flip, exposure, highlights, shadows, tint, sharpness, vignette and fade, 11 filters with a strength, crop to common shapes with straighten and zoom, any number of texts with their own time, place, colour and style, music you can hear while editing, fades from and to black, and saving the current picture as a photo. Hold the picture to see the original
+- **Works with Wayfinder's Safe folder** (reported 24 December): photos and videos from it can be edited here, in the photo editor, in Studio and in the video editor, and are saved back into the Safe folder, never in the gallery
+- **Privacy fix**: a video played from the Safe folder left a readable copy in the player's streaming cache and its place in the "Continue watching" list. Neither happens any more, and what was left there is removed. Screenshots are blocked while something from the Safe folder is open
+- Edited photos are saved at up to 4096 pixels; they used to be made smaller, to 2048
+- When the Safe folder is locked, anything from it that is still open in Memories is covered within seconds. What you were editing is kept until you unlock it
+- Back closes an open menu again. On Android 13 and later it did nothing
+
 ## v0.13.0
 
 - **Move to Safe folder**, in the photo and video viewer, for a selection, and in the video library. Wayfinder (0.10.0) encrypts them and takes them out of the gallery

@@ -77,6 +77,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import dev.wonderdesk.cinema.CinemaSettingsPanels
+import dev.wonderdesk.cinema.SafeGuard
+import dev.wonderdesk.cinema.SafeLink
 import dev.wonderdesk.shared.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -177,13 +179,14 @@ fun MemoriesApp() {
                     Nav.fromApp = true; Nav.secure = false; external = null; editing = null; studio = null; Nav.session.intValue++; viewing = list to at.coerceIn(0, list.lastIndex)
                 } else { Nav.fromApp = true; Nav.secure = i.action == "android.provider.action.REVIEW_SECURE"; Nav.externalMime = i.type; viewing = null; external = i.data }
             }
-            Intent.ACTION_EDIT -> { Nav.fromApp = true; editing = i.data }
+            Intent.ACTION_EDIT -> { Nav.fromApp = true; viewing = null; external = null; if (i.getBooleanExtra("studio", false)) { editing = null; studio = i.data } else { studio = null; editing = i.data } }
             CameraLink.ACTION_LATEST -> { Nav.secure = i.getBooleanExtra("secure", false); Nav.fromApp = Nav.secure; editing = null; external = null; Nav.latest.value = true }
             "dev.wonderdesk.memories.FAVOURITES" -> { viewing = null; external = null; Nav.startTab.value = "favorites" }
             // Opened from the home screen while a photo from another app was still up (you pressed Home instead of Back): start on the library, not that photo.
             Intent.ACTION_MAIN -> if (Nav.fromApp) { Nav.fromApp = false; Nav.secure = false; viewing = null; external = null; editing = null; studio = null }
         }
     }
+    LaunchedEffect(Unit) { withContext(Dispatchers.IO) { dev.wonderdesk.cinema.Streaming.forgetSafe(context) } }
     val latest by Nav.latest
     LaunchedEffect(latest, photos) {
         val list = photos ?: return@LaunchedEffect
@@ -1000,6 +1003,7 @@ private fun SingleViewer(uri: Uri, mime: String?, onClose: () -> Unit, onEdit: (
     var chrome by remember { mutableStateOf(true) }
     var fade by remember { mutableFloatStateOf(1f) }
     BackHandler { onClose() }
+    SafeGuard(uri)
     Box(Modifier.fillMaxSize().viewerBackdrop(c, fade)) {
         if (video) WonderVideo(uri, active = true, controls = chrome, onToggleControls = { chrome = it })
         else ZoomImage(ph, onTap = { chrome = !chrome }, onDismiss = onClose, onFade = { fade = 1f - it * .85f })
@@ -1007,7 +1011,7 @@ private fun SingleViewer(uri: Uri, mime: String?, onClose: () -> Unit, onEdit: (
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 ViewerTopBar(ph.name, null, onBack = onClose) {
                     HudButton(WonderIcons.Share, "Share", c, 44.dp) { context.share(uri, ph.mime) {} }
-                    if (!video) HudButton(WonderIcons.Edit, "Edit", c, 44.dp) { onEdit() }
+                    HudButton(WonderIcons.Edit, "Edit", c, 44.dp) { if (video) openVideoEditor(context, uri) else onEdit() }
                     if (!video) HudButton(WonderIcons.Layers, "Studio", c, 44.dp) { onStudio() }
                 }
                 // A picture on a computer (through Ripple) says so plainly: it is not saved on this phone.
@@ -1041,6 +1045,18 @@ private fun EditorScreen(uri: Uri, onClose: () -> Unit, onStudio: () -> Unit = {
     var saving by remember { mutableStateOf(false) }
     val toastRef = remember { mutableStateOf<(String) -> Unit>({}) }
     LaunchedEffect(uri) { src = withContext(Dispatchers.IO) { Gallery.load(context, uri, 2048) } }
+    // The screen works on a smaller copy; what is saved is made from the picture at its full size.
+    fun finished(s: Bitmap): Bitmap = Edits.render(Gallery.load(context, uri, 4096) ?: s, rotate, flip, crop, adjust, filter, strokes.toList())
+    // From the Safe folder: what you make goes back in there.
+    val safe = remember(uri) { SafeLink.isSafe(uri) }
+    SafeGuard(uri)
+    fun saveSafe(replace: Boolean) {
+        val s = src ?: return; saving = true
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { val out = finished(s); SafeLink.save(context, uri, context.displayName(uri).substringBeforeLast('.') + if (replace) ".jpg" else " (edited).jpg", replace) { f -> f.outputStream().use { out.compress(Bitmap.CompressFormat.JPEG, 95, it) } } } }
+            saving = false; r.onSuccess { toastRef.value("Saved in the Safe folder"); onClose() }.onFailure { toastRef.value(it.message ?: "Couldn't save") }
+        }
+    }
     // Preview: rotated/flipped source; crop overlay shows the kept area; markup draws inside the crop.
     val preview = remember(src, rotate, flip) { src?.let { s -> Bitmap.createBitmap(s, 0, 0, s.width, s.height, android.graphics.Matrix().apply { postRotate(rotate.toFloat()); if (flip) postScale(-1f, 1f) }, true) } }
     var replaceAsk by remember { mutableStateOf(false) }
@@ -1050,7 +1066,7 @@ private fun EditorScreen(uri: Uri, onClose: () -> Unit, onStudio: () -> Unit = {
             saving = true
             scope.launch {
                 val res = withContext(Dispatchers.Default) { runCatching {
-                    val out = Edits.render(s, rotate, flip, crop, adjust, filter, strokes.toList())
+                    val out = finished(s)
                     context.contentResolver.openOutputStream(uri, "wt")!!.use { o -> out.compress(Bitmap.CompressFormat.JPEG, 95, o) }
                 } }
                 saving = false
@@ -1059,9 +1075,10 @@ private fun EditorScreen(uri: Uri, onClose: () -> Unit, onStudio: () -> Unit = {
         }
     }
     if (replaceAsk) AlertDialog(onDismissRequest = { replaceAsk = false }, title = { Text("Replace the original?") },
-        text = { Text("The original picture is overwritten with this edit. Android asks once more before it does. A copy is safer.") },
+        text = { Text(if (safe) "The original picture in the Safe folder is overwritten with this edit. A copy is safer." else "The original picture is overwritten with this edit. Android asks once more before it does. A copy is safer.") },
         confirmButton = { TextButton(onClick = {
             replaceAsk = false
+            if (safe) { saveSafe(true); return@TextButton }
             runCatching { writeGrant.launch(IntentSenderRequest.Builder(Gallery.writeRequest(context, listOf(uri)).intentSender).build()) }.onFailure { toastRef.value("This picture can't be replaced, save a copy instead") }
         }) { Text("Replace") } }, dismissButton = { TextButton(onClick = { replaceAsk = false }) { Text("Keep original") } })
     WonderApp(appName = "Memories", about = ABOUT, title = "Edit", onBack = onClose, actions = {
@@ -1069,10 +1086,11 @@ private fun EditorScreen(uri: Uri, onClose: () -> Unit, onStudio: () -> Unit = {
         TextButton(enabled = src != null && !saving, onClick = { replaceAsk = true }) { Text("Replace", color = p.toolbarText, style = MaterialTheme.typography.titleMedium) }
         TextButton(enabled = src != null && !saving, onClick = {
             val s = src ?: return@TextButton
+            if (safe) { saveSafe(false); return@TextButton }
             saving = true
             scope.launch {
                 val r = withContext(Dispatchers.Default) { runCatching {
-                    val out = Edits.render(s, rotate, flip, crop, adjust, filter, strokes.toList())
+                    val out = finished(s)
                     Gallery.saveCopy(context, out, context.displayName(uri).substringBeforeLast('.') + " (edited).jpg")
                 } }
                 saving = false
