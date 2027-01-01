@@ -1,5 +1,12 @@
 # Memories changelog
 
+## Unreleased
+
+- **Cropping with corners** (reported 30 December): the whole picture stays in view and you drag the corners and sides of what you keep, move it, or pinch it. Free, or a fixed shape. Turning, mirroring and straightening are in the same place, and what you cut out is saved with exactly its own pixels
+- **The video editor is easier and in your colours.** It follows your look, light or dark. Every tool is always in the same place; Start here, Split, End here and Delete are buttons of their own; a single video can be trimmed by its ends right away; volume and music are together under Sound
+- **Screen recordings have the right shape** (reported 30 December). Clip mode kept the shape of the moment you turned it on, so clips of an upright phone could come out sideways, small and between black bars. Turn the phone and the next clip has its new shape, and so does a recording you only just began. If you turn the phone in the middle of a longer recording, the screen is shown whole
+- The Stop button is there from the first second. It was folded away behind the "recording started" message
+
 ## v0.14.0
 
 - **A new video editor** (reported 25 December). The picture stays in view while you work, and every change shows in it at once, also when the video is paused: brightness and the other sliders used to be applied late or not at all until you pressed play. What you see is what is saved, because both are drawn by the same code

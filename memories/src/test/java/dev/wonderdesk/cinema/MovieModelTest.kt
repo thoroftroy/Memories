@@ -44,4 +44,30 @@ class MovieModelTest {
     }
     @Test fun fitShowsTheWholePicture() { val g = Geometry.matrix(1080f, 1920f, 1920f, 1080f, Clip(1, 0, 0, 1), Framing(fill = false)); val (x, y) = g.at(.5f, 1f); assertEquals(.5f, x, .001f); assertTrue(y > 1f); assertEquals(0f, g.at(0f, .5f).first, .001f) }
     @Test fun filtersKeepGreysReasonable() { for (f in Filter.all) for (r in 0..2) { val v = (f.m[r * 4] + f.m[r * 4 + 1] + f.m[r * 4 + 2]) * .5f + f.m[r * 4 + 3]; assertTrue("${f.name} $v", v in .3f..0.65f) } }
+
+    private fun near(a: Crop, b: Crop) { for ((x, y) in listOf(a.x to b.x, a.y to b.y, a.w to b.w, a.h to b.h)) assertEquals("$a $b", x, y, .003f) }
+    @Test fun cropAndFramingSayTheSame() {
+        assertEquals(Framing(), Geometry.framing(Crop(), Framing(), 1920f, 1080f, 0))
+        for (turn in listOf(0, 90)) for (c in listOf(Crop(.3f, .6f, .4f, .5f), Crop(.75f, .5f, .5f, 1f), Crop(.5f, .2f, .9f, .3f))) near(c, Geometry.crop(Geometry.framing(c, Framing(), 1920f, 1080f, turn), 1920f, 1080f, turn))
+        // What the picture drawn with it shows: its top left corner is the crop's.
+        val c = Crop(.3f, .6f, .4f, .5f); val f = Geometry.framing(c, Framing(), 1920f, 1080f, 0); val (w, h) = m.copy(framing = f).size(1920, 1080, 0)
+        val (x, y) = Geometry.matrix(w.toFloat(), h.toFloat(), 1920f, 1080f, Clip(1, 0, 0, 1), f).at(0f, 1f); assertEquals(c.left, x, .004f); assertEquals(1 - c.top, y, .004f)
+        assertEquals(768 to 540, w to h)
+    }
+    @Test fun cornersStayInsideAndTheOtherCornerStaysPut() {
+        for (deg in listOf(0f, 12f, -25f)) for (lock in listOf(null, 1f, 16f / 9)) for (ex in -1..1) for (ey in -1..1) for (d in listOf(-2f, -.2f, .1f, 2f)) {
+            val from = Geometry.crop(Framing(lock ?: 1.2f, zoom = 1.8f, straighten = deg), 1920f, 1080f, 0); val c = Geometry.pull(from, ex, ey, d, d, lock, 1920f, 1080f, 0, deg)
+            assertTrue("$deg $lock $ex $ey $d $c", Geometry.inside(c, 1920f, 1080f, deg)); assertTrue(c.w > .05f && c.h > .05f)
+            if (ex > 0) assertEquals(from.left, c.left, .002f); if (ex < 0) assertEquals(from.right, c.right, .002f)
+            if (ey > 0) assertEquals(from.top, c.top, .002f); if (ey < 0) assertEquals(from.bottom, c.bottom, .002f)
+            if (lock != null) assertEquals(lock, c.w * 1920 / (c.h * 1080), .02f)
+        }
+    }
+    @Test fun aChosenShapeFits() { for (deg in listOf(0f, 10f)) for (a in listOf(9f / 16, 1f, 21f / 9)) { val c = Geometry.shaped(Crop(.8f, .3f, .3f, .5f), a, 1920f, 1080f, 0, deg); assertTrue(Geometry.inside(c, 1920f, 1080f, deg)); assertEquals(a, c.w * 1920 / (c.h * 1080), .02f) } }
+    @Test fun recordingHasTheShapeOfTheScreen() {
+        assertEquals(1080 to 2400, recordSize(1080, 2400, 1080, 2400, 0, 100)); assertEquals(2400 to 1080, recordSize(2400, 1080, 1080, 2400, 1, 100))
+        // Android still told the size from before the turn.
+        assertEquals(1080 to 2400, recordSize(2400, 1080, 1080, 2400, 0, 100)); assertEquals(864 to 1920, recordSize(1080, 2400, 1080, 2400, 2, 80))
+        assertEquals(1600 to 2560, recordSize(1600, 2560, 2560, 1600, 3, 100))
+    }
 }

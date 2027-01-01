@@ -121,6 +121,8 @@ class MovieDesk(private val context: Context, first: Uri, private val scope: Cor
     @Volatile private var frames = emptyList<Reel>()
     @Volatile var original = false; private set
     @Volatile var hideWords = false
+    /** While cropping: all of the picture, with the part that is kept marked on it. */
+    @Volatile var whole = false; set(v) { if (field != v) { field = v; view.requestRender() } }
     /** While an end of a clip is dragged the player shows that clip's whole video, so you can also pull it longer. */
     @Volatile private var peek: Clip? = null
 
@@ -132,7 +134,9 @@ class MovieDesk(private val context: Context, first: Uri, private val scope: Cor
         view.onSurface = { s -> player.setVideoSurface(s); if (s != null && !playing) show(pos) }
         view.shot = {
             val m = nowMovie; val c = peek ?: m.clips.getOrNull(nowIndex); val r = c?.let { frames.getOrNull(it.src) }; val f = m.clips.firstOrNull()?.let { frames.getOrNull(it.src) }
-            if (c == null || r == null || f == null) null else m.size(f.w, f.h, 0).let { (w, h) -> Shot(m, c, r.w, r.h, w, h, if (peek != null) m.total / 2 else nowTime, original, hideWords) }
+            if (c == null || r == null || f == null) null
+            else if (whole && peek == null) (if (c.turn % 180 != 0) r.h to r.w else r.w to r.h).let { (w, h) -> Shot(m.copy(framing = Framing(fill = false, straighten = m.framing.straighten)), c, r.w, r.h, w, h, nowTime, original, true) }
+            else m.size(f.w, f.h, 0).let { (w, h) -> Shot(m, c, r.w, r.h, w, h, if (peek != null) m.total / 2 else nowTime, original, hideWords) }
         }
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(on: Boolean) { playing = on; songPlayer?.playWhenReady = on }

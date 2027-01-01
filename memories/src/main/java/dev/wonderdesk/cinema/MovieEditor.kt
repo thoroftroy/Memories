@@ -41,7 +41,10 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Path
@@ -57,6 +60,8 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.layout.layout
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -79,11 +84,16 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-private val Back = Color(0xFF0E1013); private val Raised = Color(0xFF1A1D22); private val Higher = Color(0xFF282C33)
-private val Ink = Color(0xFFF2F4F7); private val Dim = Color(0xFF9AA1AB); private val Gold = Color(0xFFFFCF40)
+/** The editor in the colours of your look. Kept in state and not only in the composition, because the timeline and the picture draw with them too. */
+private class Inks(val back: Color, val raised: Color, val higher: Color, val track: Color, val ink: Color, val dim: Color, val accent: Color, val onAccent: Color, val danger: Color, val dark: Boolean, val bar: List<Color>, val line: Color)
+private var inks by mutableStateOf(Inks(Color.Black, Color.Black, Color.DarkGray, Color.Black, Color.White, Color.Gray, Color.White, Color.Black, Color.Red, true, listOf(Color.Black, Color.Black), Color.DarkGray))
+private fun inksOf(p: WonderPalette): Inks { val w = p.window.copy(alpha = 1f); val panel = p.panel.compositeOver(w)
+    return Inks(w, panel, p.text.copy(alpha = if (p.dark) .13f else .08f).compositeOver(panel), p.text.copy(alpha = .05f).compositeOver(w), p.text, p.secondaryText, p.accent, p.onAccent, p.danger, p.dark, p.tabBar.map { it.compositeOver(w) }, p.separator) }
+private val Back get() = inks.back; private val Raised get() = inks.raised; private val Higher get() = inks.higher
+private val Ink get() = inks.ink; private val Dim get() = inks.dim; private val Gold get() = inks.accent
 private val WordsTint = Color(0xFF8A5CD6); private val SongTint = Color(0xFF2E9E6B)
 
-private enum class Tool(val label: String) { Speed("Speed"), Volume("Volume"), Adjust("Adjust"), Filters("Filters"), Crop("Crop"), Text("Text"), Music("Music"), Fade("Fade") }
+private enum class Tool(val label: String) { Crop("Crop and turn"), Adjust("Adjust"), Filters("Filters"), Speed("Speed"), Sound("Sound"), Text("Text"), Fade("Fade") }
 
 private fun clock(ms: Long): String { val t = ms.coerceAtLeast(0); return "%d:%02d.%d".format(t / 60_000, t / 1000 % 60, t / 100 % 10) }
 private fun sign(v: Float) = "%+d".format((v * 100).toInt()).let { if (it == "+0" || it == "-0") "0" else it }
@@ -94,6 +104,7 @@ private fun sign(v: Float) = "%+d".format((v * 100).toInt()).let { if (it == "+0
  */
 @Composable
 fun MovieEditor(uri: Uri, title: String, onClose: () -> Unit) = WonderKitTheme {
+    val palette = wonderPalette(); remember(palette) { inks = inksOf(palette); 0 }
     val context = LocalContext.current; val scope = rememberCoroutineScope()
     val desk = remember { MovieDesk(context, uri, scope) }
     var ready by remember { mutableStateOf<Boolean?>(null) }
@@ -103,19 +114,22 @@ fun MovieEditor(uri: Uri, title: String, onClose: () -> Unit) = WonderKitTheme {
     var picked by remember { mutableIntStateOf(-1) }          // the chosen clip's id
     var word by remember { mutableIntStateOf(-1) }            // the chosen words' id
     var savedAt by remember { mutableIntStateOf(0) }
+    var lock by remember { mutableStateOf<Float?>(null) }     // the shape the crop keeps; null: any
     var leaving by remember { mutableStateOf(false) }; var saving by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<Int?>(null) }
     val safe = SafeLink.isSafe(uri)
     SafeGuard(uri)
-    // White signs in the status and navigation bars over this dark screen, and back to what they were after.
+    // Signs in the status and navigation bars that can be read on this screen, and back to what they were after.
     val host = androidx.compose.ui.platform.LocalView.current
-    DisposableEffect(Unit) {
+    DisposableEffect(palette.dark) {
         val win = (context as? Activity)?.window; val bars = win?.let { androidx.core.view.WindowInsetsControllerCompat(it, host) }
         val a = bars?.isAppearanceLightStatusBars; val b = bars?.isAppearanceLightNavigationBars; @Suppress("DEPRECATION") val nav = win?.navigationBarColor
-        host.post { bars?.isAppearanceLightStatusBars = false; bars?.isAppearanceLightNavigationBars = false; @Suppress("DEPRECATION") win?.navigationBarColor = 0xFF1A1D22.toInt(); if (android.os.Build.VERSION.SDK_INT >= 29) win?.isNavigationBarContrastEnforced = false }
+        host.post { bars?.isAppearanceLightStatusBars = !inks.dark; bars?.isAppearanceLightNavigationBars = !inks.dark; @Suppress("DEPRECATION") win?.navigationBarColor = Raised.toArgb(); if (android.os.Build.VERSION.SDK_INT >= 29) win?.isNavigationBarContrastEnforced = false }
         onDispose { if (a != null) bars.isAppearanceLightStatusBars = a; if (b != null) bars.isAppearanceLightNavigationBars = b; @Suppress("DEPRECATION") if (nav != null) win.navigationBarColor = nav }
     }
     val movie = desk.movie
+    val whole = tool == Tool.Crop && (movie.framing.fill || movie.framing.aspect == null)
+    SideEffect { desk.whole = whole }
     fun say(t: String) { said = t }
     LaunchedEffect(said) { if (said != null) { delay(2600); said = null } }
     LaunchedEffect(desk.error) { desk.error?.let { say(it); desk.error = null } }
@@ -133,7 +147,7 @@ fun MovieEditor(uri: Uri, title: String, onClose: () -> Unit) = WonderKitTheme {
     } }
     val pickSong = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) scope.launch {
         val len = withContext(Dispatchers.IO) { runCatching { android.media.MediaMetadataRetriever().use { it.setDataSource(context, u); it.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() } }.getOrNull() ?: 0L }
-        if (len <= 0) say("That sound can't be read") else { desk.change { it.copy(song = Song(u.toString(), context.displayName(u), len)) }; tool = Tool.Music }
+        if (len <= 0) say("That sound can't be read") else { desk.change { it.copy(song = Song(u.toString(), context.displayName(u), len)) }; tool = Tool.Sound }
     } }
     fun back() { when { progress != null -> {}; tool != null -> { tool = null; word = -1; desk.settle() }; picked >= 0 -> picked = -1; desk.edits != savedAt -> leaving = true; else -> onClose() } }
     BackHandler { back() }
@@ -160,9 +174,9 @@ fun MovieEditor(uri: Uri, title: String, onClose: () -> Unit) = WonderKitTheme {
 
     Box(Modifier.fillMaxSize().background(Back)) {
         Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
-            Row(Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().background(Raised).height(54.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Plain(WonderIcons.Close, "Close", onClick = { back() })
-                Plain(WonderIcons.Undo, "Undo", desk.canUndo) { desk.undo() }; Plain(WonderIcons.Redo, "Redo", desk.canRedo) { desk.redo() }
+                Plain(WonderIcons.Undo, "Undo", desk.canUndo) { desk.undo(); lock = null }; Plain(WonderIcons.Redo, "Redo", desk.canRedo) { desk.redo(); lock = null }
                 Text(title, Modifier.weight(1f).padding(horizontal = 6.dp), color = Dim, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Plain(WonderIcons.PhotoCamera, "Save this picture", movie.clips.isNotEmpty()) {
                     desk.pause(); val f = desk.reels[movie.clips[0].src]; val (w, h) = movie.size(f.w, f.h, 0)
@@ -173,14 +187,14 @@ fun MovieEditor(uri: Uri, title: String, onClose: () -> Unit) = WonderKitTheme {
                     } }
                 }
                 Spacer(Modifier.width(4.dp))
-                Box(Modifier.clip(RoundedCornerShape(20.dp)).background(if (movie.clips.isEmpty()) Higher else wonderPalette().accent).clickable(enabled = movie.clips.isNotEmpty() && progress == null) { desk.pause(); saving = true }.padding(horizontal = 18.dp, vertical = 8.dp)) { Text("Save", color = Color.White, fontWeight = FontWeight.SemiBold) }
+                Box(Modifier.clip(RoundedCornerShape(20.dp)).background(if (movie.clips.isEmpty()) Higher else Gold).clickable(enabled = movie.clips.isNotEmpty() && progress == null) { desk.pause(); saving = true }.padding(horizontal = 18.dp, vertical = 8.dp)) { Text("Save", color = inks.onAccent, fontWeight = FontWeight.SemiBold) }
                 Spacer(Modifier.width(6.dp))
             }
             when (ready) {
                 null -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Ink) }
                 false -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { Text("This video can't be read, so it can't be edited.", color = Ink) }
                 else -> {
-                    Stage(desk, tool, word, onWord = { word = it; if (it >= 0) tool = Tool.Text }, Modifier.weight(1f).fillMaxWidth().pointerInput(Unit) { detectTapGestures { picked = -1 } })
+                    Stage(desk, tool, whole, lock, word, onWord = { word = it; if (it >= 0) tool = Tool.Text }, Modifier.weight(1f).fillMaxWidth().pointerInput(Unit) { detectTapGestures { picked = -1 } })
                     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(clock(desk.pos), Modifier.weight(1f), color = Ink, style = MaterialTheme.typography.labelLarge)
                         Plain(WonderIcons.SkipPrevious, "One picture back") { desk.nudge(-1) }
@@ -188,27 +202,38 @@ fun MovieEditor(uri: Uri, title: String, onClose: () -> Unit) = WonderKitTheme {
                         Plain(WonderIcons.SkipNext, "One picture forward") { desk.nudge(1) }
                         Text(clock(movie.total), Modifier.weight(1f), color = Dim, style = MaterialTheme.typography.labelLarge, textAlign = androidx.compose.ui.text.style.TextAlign.End)
                     }
-                    Timeline(desk, picked, word, onPick = { picked = it; if (it >= 0) { word = -1; if (tool == Tool.Text) tool = null } }, onWord = { word = it; picked = -1; tool = Tool.Text }, onSong = { picked = -1; tool = Tool.Music }, onAdd = { pickClip.launch(arrayOf("video/*")) })
+                    // Cropping is about the picture: it gets the room.
+                    if (tool != Tool.Crop) Timeline(desk, picked, word, onPick = { picked = if (desk.movie.clips.size > 1) it else -1; if (it >= 0) { word = -1; if (tool == Tool.Text) tool = null } }, onWord = { word = it; picked = -1; tool = Tool.Text }, onSong = { picked = -1; tool = Tool.Sound }, onAdd = { pickClip.launch(arrayOf("video/*")) })
                     AnimatedContent(tool, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "tool") { t ->
-                        if (t == null) ToolBar(movie, clip, picked >= 0,
-                            onTool = { k -> desk.pause(); tool = k; if (k == Tool.Text) word = movie.wordsAt(desk.pos).firstOrNull()?.id ?: -1 },
-                            onSplit = { val m = desk.movie.split(desk.pos); if (m == null) say("Move the playhead further into a clip to split it") else { desk.change { m }; picked = -1 } },
-                            onDelete = { if (movie.clips.size > 1) { desk.change { it.remove(at) }; picked = -1 } else say("This is the only clip. Drag its ends to make it shorter") },
-                            onTwice = { desk.change { it.twice(at) } }, onTurn = { desk.change { m -> m.with(at) { it.copy(turn = (it.turn + 90) % 360) } } }, onFlip = { desk.change { m -> m.with(at) { it.copy(flip = !it.flip) } } },
-                            onMove = { by -> clip?.let { c -> desk.change { it.move(at, at + by) }; picked = c.id; desk.show(desk.movie.startOf(desk.movie.clips.indexOfFirst { it.id == c.id })) } }, canLeft = at > 0, canRight = at < movie.clips.lastIndex,
-                            onAdd = { pickClip.launch(arrayOf("video/*")) }, onLetGo = { picked = -1 })
-                        else ToolPanel(t, desk, at, word, onWord = { word = it }, onSong = { pickSong.launch(arrayOf("audio/*")) }, say = ::say) { tool = null; word = -1; desk.settle() }
+                        if (t == null) Column(Modifier.background(Raised)) {
+                            // What you do to the clip under the line, always in the same place.
+                            fun cut(front: Boolean) { val c = desk.movie.clips.getOrNull(at) ?: return; val a = desk.movie.startOf(at); val s = desk.movie.sourceTime(at, desk.pos.coerceIn(a, a + c.len))
+                                if (if (front) c.end - s < Movie.MIN_CLIP || s == c.start else s - c.start < Movie.MIN_CLIP || s == c.end) { say(if (front) "Move the timeline to where the video should start" else "Move the timeline to where the video should end"); return }
+                                desk.pause(); desk.change { m -> m.with(at) { if (front) it.copy(start = s) else it.copy(end = s) } }; desk.show(if (front) a else desk.movie.startOf(at) + desk.movie.clips[at].len - 1) }
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Act("Start here", "Cut off everything before the line") { cut(true) }
+                                Act("Split", "Cut the clip in two at the line") { val m = desk.movie.split(desk.pos); if (m == null) say("Move the timeline further into the clip to split it") else { desk.pause(); desk.change { m }; picked = desk.movie.clips[desk.movie.indexAt(desk.pos)].id } }
+                                Act("End here", "Cut off everything after the line") { cut(false) }
+                                Act("Delete", "Delete this clip", movie.clips.size > 1) { desk.change { it.remove(at) }; picked = -1 }
+                            }
+                            if (movie.clips.size > 1) Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                fun move(by: Int) { clip?.let { c -> desk.change { it.move(at, at + by) }; picked = c.id; desk.show(desk.movie.startOf(desk.movie.clips.indexOfFirst { it.id == c.id })) } }
+                                Act("Move earlier", "Move this clip earlier", at > 0) { move(-1) }; Act("Duplicate", "Duplicate this clip") { desk.change { it.twice(at) } }; Act("Move later", "Move this clip later", at < movie.clips.lastIndex) { move(1) }
+                            }
+                            ToolBar(movie, onAdd = { pickClip.launch(arrayOf("video/*")) }) { k -> desk.pause(); tool = k; if (k == Tool.Text) word = movie.wordsAt(desk.pos).firstOrNull()?.id ?: -1; if (k == Tool.Crop) lock = null }
+                        }
+                        else ToolPanel(t, desk, at, lock, { lock = it }, word, onWord = { word = it }, onSong = { pickSong.launch(arrayOf("audio/*")) }, say = ::say) { tool = null; word = -1; desk.settle() }
                     }
                 }
             }
         }
-        said?.let { Text(it, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp, start = 24.dp, end = 24.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xF0282C33)).padding(horizontal = 18.dp, vertical = 10.dp), color = Ink, style = MaterialTheme.typography.bodyMedium) }
+        said?.let { Text(it, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp, start = 24.dp, end = 24.dp).clip(RoundedCornerShape(20.dp)).background(Higher.copy(alpha = .96f)).padding(horizontal = 18.dp, vertical = 10.dp), color = Ink, style = MaterialTheme.typography.bodyMedium) }
         if (progress != null || busy != null) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .72f)).pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } } }, contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 val pc = progress
-                if (pc != null && busy == null) { Box(contentAlignment = Alignment.Center) { CircularProgressIndicator(progress = { pc / 100f }, Modifier.size(96.dp), color = Ink, trackColor = Higher, strokeWidth = 6.dp); Text("$pc%", color = Ink, style = MaterialTheme.typography.titleMedium) } } else CircularProgressIndicator(color = Ink)
-                Text(busy ?: "Saving your video", color = Ink); if (pc != null && busy == null) { Text("You can use other apps meanwhile", color = Dim, style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = { MovieExport.cancel(); WonderBusy.end(context.applicationContext); progress = null }) { Text("Cancel", color = Gold) } }
+                if (pc != null && busy == null) { Box(contentAlignment = Alignment.Center) { CircularProgressIndicator(progress = { pc / 100f }, Modifier.size(96.dp), color = Color.White, trackColor = Color.White.copy(alpha = .2f), strokeWidth = 6.dp); Text("$pc%", color = Color.White, style = MaterialTheme.typography.titleMedium) } } else CircularProgressIndicator(color = Color.White)
+                Text(busy ?: "Saving your video", color = Color.White); if (pc != null && busy == null) { Text("You can use other apps meanwhile", color = Color.White.copy(alpha = .7f), style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { MovieExport.cancel(); WonderBusy.end(context.applicationContext); progress = null }) { Text("Cancel", color = Color.White) } }
             }
         }
     }
@@ -216,13 +241,14 @@ fun MovieEditor(uri: Uri, title: String, onClose: () -> Unit) = WonderKitTheme {
     if (saving) SaveDialog(uri, title, desk, safe, onDismiss = { saving = false }) { over, replaceSafe, short -> saving = false; save(over, replaceSafe, short) }
 }
 
-/** The picture, as large as it fits. Tap plays, holding shows it unedited; with Crop or Text open, fingers move and pinch those. */
+/** The picture, as large as it fits. Tap plays, holding shows it unedited; with Text open, fingers move and pinch it. Cropping shows all of the picture with [CropFrame] on it. */
 @Composable
-private fun Stage(desk: MovieDesk, tool: Tool?, word: Int, onWord: (Int) -> Unit, modifier: Modifier) {
+private fun Stage(desk: MovieDesk, tool: Tool?, whole: Boolean, lock: Float?, word: Int, onWord: (Int) -> Unit, modifier: Modifier) {
     val movie = desk.movie; val first = movie.clips.firstOrNull()?.let { desk.reels.getOrNull(it.src) } ?: return
-    val (w, h) = movie.size(first.w, first.h, 0)
+    val shown = movie.clips[movie.indexAt(desk.pos)]; val reel = desk.reels[shown.src]
+    val (w, h) = if (!whole) movie.size(first.w, first.h, 0) else if (shown.turn % 180 != 0) reel.h to reel.w else reel.w to reel.h
     val nowTool by rememberUpdatedState(tool); val nowWord by rememberUpdatedState(word); val pick by rememberUpdatedState(onWord)
-    BoxWithConstraints(modifier.padding(horizontal = 10.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
+    BoxWithConstraints(modifier.padding(horizontal = if (whole) 24.dp else 10.dp, vertical = if (whole) 20.dp else 6.dp), contentAlignment = Alignment.Center) {
         val k = min(constraints.maxWidth / w.toFloat(), constraints.maxHeight / h.toFloat()); val d = LocalDensity.current
         Box(with(d) { Modifier.size((w * k).toDp(), (h * k).toDp()) }) {
             AndroidView({ desk.view }, Modifier.fillMaxSize())
@@ -240,9 +266,7 @@ private fun Stage(desk: MovieDesk, tool: Tool?, word: Int, onWord: (Int) -> Unit
                         if (e.changes.count { it.pressed } > 1) many = true
                         val pan = e.calculatePan(); val zoom = e.calculateZoom(); moved += pan.getDistance()
                         if (moved >= viewConfiguration.touchSlop || many) {
-                            if (t == Tool.Crop) desk.change("frame") { m -> val c = m.clips[m.indexAt(desk.pos)]; val r = desk.reels[c.src]; val f = m.framing; val z = (f.zoom * zoom).coerceIn(1f, 8f)
-                                m.copy(framing = Geometry.hold(f.copy(zoom = z, panX = f.panX * z / f.zoom + pan.x / W, panY = f.panY * z / f.zoom + pan.y / H), w.toFloat(), h.toFloat(), r.w.toFloat(), r.h.toFloat(), c.turn)) }
-                            else if (id >= 0) desk.change("words") { m -> m.copy(words = m.words.map { if (it.id != id) it else {
+                            if (id >= 0) desk.change("words") { m -> m.copy(words = m.words.map { if (it.id != id) it else {
                                 var x = it.x + pan.x / W; var y = it.y + pan.y / H
                                 it.copy(x = x.coerceIn(.02f, .98f), y = y.coerceIn(.02f, .98f), size = (it.size * zoom).coerceIn(.02f, .3f)) } }) }
                         }
@@ -253,11 +277,58 @@ private fun Stage(desk: MovieDesk, tool: Tool?, word: Int, onWord: (Int) -> Unit
                     if (!held && moved < viewConfiguration.touchSlop && !many) { if (hit != null) { desk.pause(); pick(hit.id) } else if (t != Tool.Text) desk.toggle() }
                 }
             }) {
-                if (tool == Tool.Crop) { for (i in 1..2) { drawLine(Color.White.copy(alpha = .4f), Offset(size.width * i / 3, 0f), Offset(size.width * i / 3, size.height), 1.5f); drawLine(Color.White.copy(alpha = .4f), Offset(0f, size.height * i / 3), Offset(size.width, size.height * i / 3), 1.5f) }; drawRect(Color.White, style = Stroke(3f)) }
                 if (tool == Tool.Text) movie.words.firstOrNull { it.id == word && desk.pos in it.start until it.end && it.text.isNotBlank() }?.let { val b = WordsPaint.box(it, size.width.toInt(), size.height.toInt())
                     drawRoundRect(Gold, Offset(b.left, b.top), Size(b.width(), b.height()), CornerRadius(8f), style = Stroke(3f)) }
             }
-            if (desk.original) Text("Original", Modifier.align(Alignment.TopCenter).padding(8.dp).clip(RoundedCornerShape(12.dp)).background(Color.Black.copy(alpha = .6f)).padding(horizontal = 12.dp, vertical = 4.dp), color = Ink, style = MaterialTheme.typography.labelMedium)
+            if (whole) CropFrame(desk, shown, reel, lock, Modifier.matchParentSize())
+            if (desk.original) Text("Original", Modifier.align(Alignment.TopCenter).padding(8.dp).clip(RoundedCornerShape(12.dp)).background(Color.Black.copy(alpha = .6f)).padding(horizontal = 12.dp, vertical = 4.dp), color = Color.White, style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
+/** What is kept of the picture: corners and sides to drag, the inside to move it, two fingers to resize it. The rest of the picture is dimmed. */
+@Composable
+private fun CropFrame(desk: MovieDesk, clip: Clip, reel: Reel, lock: Float?, modifier: Modifier) {
+    val sw = reel.w.toFloat(); val sh = reel.h.toFloat(); val keep by rememberUpdatedState(lock)
+    val c = Geometry.crop(desk.movie.framing, sw, sh, clip.turn, if (clip.turn % 180 != 0) sh / sw else sw / sh)
+    val now by rememberUpdatedState(c); val reach = with(LocalDensity.current) { 30.dp.toPx() }; var busy by remember { mutableStateOf(false) }
+    // The handles stick out of the picture, and so may the finger.
+    Box(modifier.layout { m, k -> val o = reach.toInt(); val p = m.measure(androidx.compose.ui.unit.Constraints.fixed(k.maxWidth + 2 * o, k.maxHeight + 2 * o)); layout(k.maxWidth, k.maxHeight) { p.place(-o, -o) } }
+        .systemGestureExclusion().semantics { contentDescription = "Crop. Drag the corners" }.pointerInput(desk, clip.id, clip.turn) {
+            awaitEachGesture {
+                val down = awaitFirstDown(); down.consume(); val W = size.width - 2 * reach; val H = size.height - 2 * reach; val p = down.position - Offset(reach, reach); var at = now
+                val l = at.left * W; val r = at.right * W; val t = at.top * H; val b = at.bottom * H
+                // The nearer side wins, so a small frame can still be pulled by all four corners. The middle third of a side pulls only that side.
+                fun side(v: Float, low: Float, high: Float) = if (min(abs(v - low), abs(v - high)) > reach) 0 else if (abs(v - low) < abs(v - high)) -1 else 1
+                val inX = p.x in l - reach..r + reach; val inY = p.y in t - reach..b + reach
+                var ex = if (inY) side(p.x, l, r) else 0; var ey = if (inX) side(p.y, t, b) else 0
+                // In the middle of a small frame: move it.
+                if (p.x in l + (r - l) * .3f..r - (r - l) * .3f && p.y in t + (b - t) * .3f..b - (b - t) * .3f) { ex = 0; ey = 0 }
+                busy = true
+                fun put(n: Crop) { at = n; desk.change("frame") { m -> m.copy(framing = Geometry.framing(n, m.framing, sw, sh, clip.turn)) } }
+                while (true) {
+                    val e = awaitPointerEvent(); val on = e.changes.filter { it.pressed }; if (on.isEmpty()) break
+                    val pan = e.calculatePan(); val deg = desk.movie.framing.straighten
+                    if (on.size > 1) { val z = e.calculateZoom(); val shape = at.w * (if (clip.turn % 180 != 0) sh else sw) / (at.h * (if (clip.turn % 180 != 0) sw else sh))
+                        // Both corners by half, so it grows around its middle.
+                        val g = at.w * (z - 1) / 2; val one = Geometry.pull(at, 1, 1, g, 0f, shape, sw, sh, clip.turn, deg); put(Geometry.pull(Geometry.pull(one, -1, -1, -g, 0f, shape, sw, sh, clip.turn, deg), 0, 0, pan.x / W, pan.y / H, null, sw, sh, clip.turn, deg)) }
+                    else if (pan != Offset.Zero) put(Geometry.pull(at, ex, ey, pan.x / W, pan.y / H, keep, sw, sh, clip.turn, deg))
+                    e.changes.forEach { it.consume() }
+                }
+                busy = false; desk.settle()
+            }
+        }) {
+        Canvas(Modifier.fillMaxSize()) {
+            val W = size.width - 2 * reach; val H = size.height - 2 * reach; val l = reach + c.left * W; val t = reach + c.top * H; val r = reach + c.right * W; val b = reach + c.bottom * H
+            val dim = Color.Black.copy(alpha = if (busy) .45f else .62f)
+            drawRect(dim, Offset(reach, reach), Size(W, t - reach)); drawRect(dim, Offset(reach, b), Size(W, reach + H - b)); drawRect(dim, Offset(reach, t), Size(l - reach, b - t)); drawRect(dim, Offset(r, t), Size(reach + W - r, b - t))
+            for (i in 1..2) { val a = Color.White.copy(alpha = if (busy) .6f else .3f); drawLine(a, Offset(l + (r - l) * i / 3, t), Offset(l + (r - l) * i / 3, b), 1.5f); drawLine(a, Offset(l, t + (b - t) * i / 3), Offset(r, t + (b - t) * i / 3), 1.5f) }
+            drawRect(Color.White, Offset(l, t), Size(r - l, b - t), style = Stroke(1.5f.dp.toPx()))
+            // Corners and sides you can see and hit, with a dark edge so they show on a white picture too.
+            val long = min(24.dp.toPx(), min(r - l, b - t) * .3f); val o = 2.dp.toPx()
+            for ((col, wide) in listOf(Color.Black.copy(alpha = .45f) to 7.dp.toPx(), Color.White to 4.5f.dp.toPx())) { fun line(x: Float, y: Float, x2: Float, y2: Float) = drawLine(col, Offset(x, y), Offset(x2, y2), wide, androidx.compose.ui.graphics.StrokeCap.Round)
+                for ((x, sx) in listOf(l - o to 1, r + o to -1)) { for ((y, sy) in listOf(t - o to 1, b + o to -1)) { line(x, y, x + long * sx, y); line(x, y, x, y + long * sy) }; line(x, (t + b) / 2 - long / 2, x, (t + b) / 2 + long / 2) }
+                for (y in listOf(t - o, b + o)) line((l + r) / 2 - long / 2, y, (l + r) / 2 + long / 2, y) }
         }
     }
 }
@@ -276,11 +347,11 @@ private fun Timeline(desk: MovieDesk, picked: Int, word: Int, onPick: (Int) -> U
     val rowTop = with(d) { 20.dp.toPx() }; val rowH = with(d) { 56.dp.toPx() }; val wordsTop = rowTop + rowH + with(d) { 6.dp.toPx() }; val laneH = with(d) { 22.dp.toPx() }; val gap = with(d) { 4.dp.toPx() }
     val songTop = wordsTop + (if (movie.words.isEmpty()) 0f else laneH + gap); val grip = with(d) { 16.dp.toPx() }
     val height = 82.dp + (if (movie.words.isEmpty()) 0.dp else 26.dp) + (if (movie.song == null) 0.dp else 26.dp) + 6.dp
-    val nowPicked by rememberUpdatedState(picked); val nowWord by rememberUpdatedState(word); val pick by rememberUpdatedState(onPick); val pickWord by rememberUpdatedState(onWord); val song by rememberUpdatedState(onSong); val add by rememberUpdatedState(onAdd)
+    val held = if (movie.clips.size == 1) movie.clips[0].id else picked; val nowPicked by rememberUpdatedState(held); val nowWord by rememberUpdatedState(word); val pick by rememberUpdatedState(onPick); val pickWord by rememberUpdatedState(onWord); val song by rememberUpdatedState(onSong); val add by rememberUpdatedState(onAdd)
     val nowSongTop by rememberUpdatedState(songTop)
-    val label = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF9AA1AB.toInt(); textSize = with(d) { 10.dp.toPx() }; textAlign = android.graphics.Paint.Align.CENTER } }
+    val label = remember(inks) { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = Dim.toArgb(); textSize = with(d) { 10.dp.toPx() }; textAlign = android.graphics.Paint.Align.CENTER } }
     val inBar = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = android.graphics.Color.WHITE; textSize = with(d) { 11.dp.toPx() } } }
-    BoxWithConstraints(Modifier.fillMaxWidth().height(height).background(Color(0xFF14171B))) {
+    BoxWithConstraints(Modifier.fillMaxWidth().height(height).background(inks.track)) {
         val width = constraints.maxWidth.toFloat()
         if (perMs == 0f && movie.total > 0) perMs = (width * 1.8f / movie.total).coerceIn(width / 600_000f, width / 1_500f)
         val low = min(width * .5f / movie.total.coerceAtLeast(1), width / 2_000f)
@@ -325,7 +396,7 @@ private fun Timeline(desk: MovieDesk, picked: Int, word: Int, onPick: (Int) -> U
                         when {
                             inWords -> m.words.lastOrNull { t in it.start until it.end }?.let { pickWord(it.id); if (desk.pos !in it.start until it.end) desk.show(it.start) } ?: pick(-1)
                             m.song != null && y in nowSongTop - gap..nowSongTop + laneH + gap && t in 0..m.total -> song()
-                            inClips && t in 0 until m.total -> { val c = m.clips[m.indexAt(t)]; pick(if (c.id == nowPicked) -1 else c.id) }
+                            inClips && t in 0 until m.total -> { val c = m.clips[m.indexAt(t)]; pick(if (c.id == nowPicked && m.clips.size > 1) -1 else c.id) }
                             inClips && t >= m.total && dx0 < x(m.total) + rowH * 1.5f -> add()
                             else -> pick(-1)
                         } }
@@ -354,9 +425,9 @@ private fun Timeline(desk: MovieDesk, picked: Int, word: Int, onPick: (Int) -> U
                     val tag = listOfNotNull(if (c.speed != 1f) "%s×".format(c.speed.toString().removeSuffix(".0")) else null, if (c.volume == 0f) "muted" else null).joinToString("  ")
                     if (tag.isNotEmpty()) { val tw = inBar.measureText(tag); drawRoundRect(Color.Black.copy(alpha = .6f), Offset(l + 5.dp.toPx(), rowTop + 5.dp.toPx()), Size(tw + 10.dp.toPx(), 17.dp.toPx()), CornerRadius(9.dp.toPx())); drawIntoCanvas { it.nativeCanvas.drawText(tag, l + 10.dp.toPx(), rowTop + 17.5f.dp.toPx(), inBar) } }
                 }
-                if (c.id == picked) {
+                if (c.id == held) {
                     drawRect(Gold, Offset(l, rowTop - 1), Size(r - l, rowH + 2), style = Stroke(3.dp.toPx()))
-                    for ((gx, sideX) in listOf(l - grip to -1, r to 1)) { drawRoundRect(Gold, Offset(gx, rowTop - 2.dp.toPx()), Size(grip, rowH + 4.dp.toPx()), CornerRadius(5.dp.toPx())); drawLine(Color(0xFF5B4708), Offset(gx + grip / 2 - sideX, rowTop + rowH * .34f), Offset(gx + grip / 2 - sideX, rowTop + rowH * .66f), 2.5f.dp.toPx(), androidx.compose.ui.graphics.StrokeCap.Round) }
+                    for ((gx, sideX) in listOf(l - grip to -1, r to 1)) { drawRoundRect(Gold, Offset(gx, rowTop - 2.dp.toPx()), Size(grip, rowH + 4.dp.toPx()), CornerRadius(5.dp.toPx())); drawLine(inks.onAccent, Offset(gx + grip / 2 - sideX, rowTop + rowH * .34f), Offset(gx + grip / 2 - sideX, rowTop + rowH * .66f), 2.5f.dp.toPx(), androidx.compose.ui.graphics.StrokeCap.Round) }
                 }
             }
             // A place to add the next video.
@@ -367,34 +438,27 @@ private fun Timeline(desk: MovieDesk, picked: Int, word: Int, onPick: (Int) -> U
             for (t in movie.words.sortedBy { it.id == word }) bar(t.start, t.end, wordsTop, WordsTint, t.text.ifBlank { "Text" }.replace('\n', ' '), t.id == word)
             movie.song?.let { bar(0, movie.total, songTop, SongTint, "♪  " + it.name, false) }
             // The playhead.
-            drawLine(Color.Black.copy(alpha = .5f), Offset(mid, 0f), Offset(mid, size.height), 4.dp.toPx()); drawLine(Color.White, Offset(mid, 0f), Offset(mid, size.height), 2.dp.toPx())
+            drawLine(Back.copy(alpha = .7f), Offset(mid, 0f), Offset(mid, size.height), 5.dp.toPx()); drawLine(Ink, Offset(mid, 0f), Offset(mid, size.height), 2.5f.dp.toPx()); drawCircle(Ink, 5.dp.toPx(), Offset(mid, 5.dp.toPx()))
         }
     }
 }
 
 @Composable
-private fun ToolBar(movie: Movie, clip: Clip?, chosen: Boolean, onTool: (Tool) -> Unit, onSplit: () -> Unit, onDelete: () -> Unit, onTwice: () -> Unit, onTurn: () -> Unit, onFlip: () -> Unit, onMove: (Int) -> Unit, canLeft: Boolean, canRight: Boolean, onAdd: () -> Unit, onLetGo: () -> Unit) {
-    Row(Modifier.fillMaxWidth().height(78.dp).background(Raised), verticalAlignment = Alignment.CenterVertically) {
-        // The one used most stays where it is; the others scroll, from the start again when a clip is chosen or let go.
-        Spacer(Modifier.width(6.dp)); if (chosen) ToolButton(WonderIcons.Apps, "All tools", onClick = onLetGo); ToolButton(WonderIcons.ContentCut, "Split", onClick = onSplit)
-        Box(Modifier.width(1.dp).height(36.dp).background(Higher))
-        key(chosen) { Row(Modifier.weight(1f).scrollRow().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        // With a clip chosen its own tools come first.
-        if (chosen) { ToolButton(WonderIcons.Delete, "Delete", onClick = onDelete) }
-        else ToolButton(WonderIcons.Add, "Add clip", onClick = onAdd)
-        ToolButton(WonderIcons.Speed, "Speed", on = clip != null && clip.speed != 1f) { onTool(Tool.Speed) }
-        ToolButton(if (movie.mute || clip?.volume == 0f) WonderIcons.VolumeOff else WonderIcons.VolumeUp, "Volume", on = movie.mute || clip != null && clip.volume != 1f) { onTool(Tool.Volume) }
-        if (chosen) { ToolButton(WonderIcons.ArrowBack, "Earlier", canLeft) { onMove(-1) }; ToolButton(WonderIcons.ArrowForward, "Later", canRight) { onMove(1) }; ToolButton(WonderIcons.ContentCopy, "Duplicate", onClick = onTwice) }
-        if (!chosen) {
-            ToolButton(WonderIcons.Tune, "Adjust", on = movie.look.copy(filter = 0, strength = 1f) != Look()) { onTool(Tool.Adjust) }
-            ToolButton(WonderIcons.Palette, "Filters", on = movie.look.filter != 0) { onTool(Tool.Filters) }
-            ToolButton(WonderIcons.Crop, "Crop", on = movie.framing != Framing()) { onTool(Tool.Crop) }
-            ToolButton(WonderIcons.FormatSize, "Text", on = movie.words.isNotEmpty()) { onTool(Tool.Text) }
-            ToolButton(WonderIcons.MusicNote, "Music", on = movie.song != null) { onTool(Tool.Music) }
-        }
-        ToolButton(WonderIcons.RotateRight, "Rotate", on = clip != null && clip.turn != 0, onClick = onTurn); ToolButton(WonderIcons.SwapHoriz, "Flip", on = clip?.flip == true, onClick = onFlip)
-        if (!chosen) ToolButton(WonderIcons.DarkMode, "Fade", on = movie.fadeIn || movie.fadeOut) { onTool(Tool.Fade) }
-        } }
+private fun RowScope.Act(label: String, what: String, enabled: Boolean = true, onClick: () -> Unit) = Box(Modifier.weight(1f).heightIn(min = 42.dp).clip(RoundedCornerShape(12.dp)).background(if (enabled) Higher else Higher.copy(alpha = .4f)).clickable(enabled = enabled, onClickLabel = what, onClick = onClick).padding(horizontal = 4.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
+    Text(label, color = if (enabled) Ink else Dim.copy(alpha = .5f), style = MaterialTheme.typography.labelLarge, maxLines = 2, textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
+
+/** Every tool, always in the same order. A dot marks what you have changed. */
+@Composable
+private fun ToolBar(movie: Movie, onAdd: () -> Unit, onTool: (Tool) -> Unit) {
+    Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(inks.bar.ifEmpty { listOf(Raised, Raised) }.let { if (it.size == 1) it + it else it })).scrollRow().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        ToolButton(WonderIcons.Crop, "Crop", on = movie.framing != Framing() || movie.clips.any { it.turn != 0 || it.flip }) { onTool(Tool.Crop) }
+        ToolButton(WonderIcons.Tune, "Adjust", on = movie.look.copy(filter = 0, strength = 1f) != Look()) { onTool(Tool.Adjust) }
+        ToolButton(WonderIcons.Palette, "Filters", on = movie.look.filter != 0) { onTool(Tool.Filters) }
+        ToolButton(WonderIcons.VolumeUp, "Sound", on = movie.mute || movie.song != null || movie.clips.any { it.volume != 1f }) { onTool(Tool.Sound) }
+        ToolButton(WonderIcons.FormatSize, "Text", on = movie.words.isNotEmpty()) { onTool(Tool.Text) }
+        ToolButton(WonderIcons.Speed, "Speed", on = movie.clips.any { it.speed != 1f }) { onTool(Tool.Speed) }
+        ToolButton(WonderIcons.DarkMode, "Fade", on = movie.fadeIn || movie.fadeOut) { onTool(Tool.Fade) }
+        ToolButton(WonderIcons.Add, "Add clip", onClick = onAdd)
     }
 }
 
@@ -411,7 +475,7 @@ private fun ToolButton(icon: ImageVector, label: String, enabled: Boolean = true
 private fun Plain(icon: ImageVector, what: String, enabled: Boolean = true, onClick: () -> Unit) = IconButton(onClick, enabled = enabled) { Icon(icon, what, tint = if (enabled) Ink else Dim.copy(alpha = .4f)) }
 
 @Composable
-private fun Pill(label: String, on: Boolean, onClick: () -> Unit) = Text(label, Modifier.clip(RoundedCornerShape(18.dp)).background(if (on) Ink else Higher).clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp), color = if (on) Color(0xFF14171B) else Ink, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+private fun Pill(label: String, on: Boolean, onClick: () -> Unit) = Text(label, Modifier.clip(RoundedCornerShape(18.dp)).background(if (on) Gold else Higher).clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp), color = if (on) inks.onAccent else Ink, style = MaterialTheme.typography.labelLarge, maxLines = 1)
 
 /** A slider with its name and value; a tap on the value puts it back. */
 @Composable
@@ -420,7 +484,7 @@ private fun Dial(label: String, value: Float, range: ClosedFloatingPointRange<Fl
         Row(verticalAlignment = Alignment.CenterVertically) { Text(label, Modifier.weight(1f), color = Ink, style = MaterialTheme.typography.labelLarge)
             Text(show(value), Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Back to normal") { onChange(rest); onDone() }.padding(horizontal = 8.dp, vertical = 2.dp), color = if (value == rest) Dim else Gold, style = MaterialTheme.typography.labelLarge) }
         // The middle holds a little, so it is easy to come back to.
-        Slider(value, { v -> onChange(if (abs(v - rest) < (range.endInclusive - range.start) * .018f) rest else v) }, Modifier.height(36.dp), valueRange = range, onValueChangeFinished = onDone, colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = wonderPalette().accent, inactiveTrackColor = Higher))
+        Slider(value, { v -> onChange(if (abs(v - rest) < (range.endInclusive - range.start) * .018f) rest else v) }, Modifier.height(36.dp), valueRange = range, onValueChangeFinished = onDone, colors = SliderDefaults.colors(thumbColor = Gold, activeTrackColor = Gold, inactiveTrackColor = Higher))
     }
 }
 
@@ -432,16 +496,16 @@ private val KNOBS = listOf(
     Knob("Vignette", 0f, { it.vignette }, { l, v -> l.copy(vignette = v) }), Knob("Fade", 0f, { it.fade }, { l, v -> l.copy(fade = v) }))
 
 @Composable
-private fun ToolPanel(t: Tool, desk: MovieDesk, at: Int, word: Int, onWord: (Int) -> Unit, onSong: () -> Unit, say: (String) -> Unit, onDone: () -> Unit) {
+private fun ToolPanel(t: Tool, desk: MovieDesk, at: Int, lock: Float?, onLock: (Float?) -> Unit, word: Int, onWord: (Int) -> Unit, onSong: () -> Unit, say: (String) -> Unit, onDone: () -> Unit) {
     val movie = desk.movie; val clip = movie.clips.getOrNull(at) ?: return; val scope = rememberCoroutineScope()
     fun look(step: String? = "look", f: (Look) -> Look) = desk.change(step) { it.copy(look = f(it.look)) }
     val many = movie.clips.size > 1
     Column(Modifier.fillMaxWidth().background(Raised).padding(start = 16.dp, end = 16.dp, bottom = 10.dp)) {
         Row(Modifier.fillMaxWidth().height(46.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(t.label + if (many && (t == Tool.Speed || t == Tool.Volume)) " of clip ${at + 1}" else "", Modifier.weight(1f), color = Ink, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text(t.label + if (many && t == Tool.Speed) " of clip ${at + 1}" else "", Modifier.weight(1f), color = Ink, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             val reset: (() -> Unit)? = when (t) {
                 Tool.Adjust -> if (movie.look.copy(filter = 0, strength = 1f) != Look()) ({ look(null) { Look(filter = it.filter, strength = it.strength) } }) else null
-                Tool.Crop -> if (movie.framing != Framing()) ({ desk.change { it.copy(framing = Framing()) } }) else null
+                Tool.Crop -> if (movie.framing != Framing() || clip.turn != 0 || clip.flip) ({ onLock(null); desk.change { m -> m.copy(framing = Framing()).with(at) { it.copy(turn = 0, flip = false) } } }) else null
                 else -> null
             }
             if (reset != null) TextButton(onClick = reset) { Text("Reset", color = Dim) }
@@ -454,11 +518,6 @@ private fun ToolPanel(t: Tool, desk: MovieDesk, at: Int, word: Int, onWord: (Int
                 // Even steps for slower and faster: halfway to the left is as much slower as halfway to the right is faster.
                 Dial("Plays for ${clock(clip.len)}", kotlin.math.log2(clip.speed), -2f..2f, 0f, { "%.2f×".format(clip.speed) }, desk::settle) { v -> set((Math.pow(2.0, v.toDouble()) * 20).toInt().coerceAtLeast(5) / 20f, "speed") }
                 if (many) TextButton(onClick = { desk.change { m -> m.copy(clips = m.clips.map { it.copy(speed = clip.speed) }) } }) { Text("Use for all clips", color = Dim) }
-            }
-            Tool.Volume -> {
-                if (!movie.mute) Dial("Sound of the video", clip.volume, 0f..2f, 1f, { "${(it * 100).toInt()}%" }, desk::settle) { v -> desk.change("volume") { m -> m.with(at) { it.copy(volume = v) } } }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Pill(if (many) "Mute every clip" else "Mute", movie.mute) { desk.change { it.copy(mute = !it.mute) } }
-                    if (many && !movie.mute) Pill("Use for all clips", false) { desk.change { m -> m.copy(clips = m.clips.map { it.copy(volume = clip.volume) }) } } }
             }
             Tool.Adjust -> {
                 var i by remember { mutableIntStateOf(0) }; var measuring by remember { mutableStateOf(false) }; val k = KNOBS[i]
@@ -479,24 +538,35 @@ private fun ToolPanel(t: Tool, desk: MovieDesk, at: Int, word: Int, onWord: (Int
                 if (movie.look.filter != 0) Dial("Strength", movie.look.strength, 0f..1f, 1f, { "${(it * 100).toInt()}%" }, desk::settle) { v -> look("strength") { it.copy(strength = v) } }
             }
             Tool.Crop -> {
-                val f = movie.framing; val r = desk.reels[clip.src]
-                fun set(step: String?, n: Framing) = desk.change(step) { m -> val first = desk.reels[m.clips[0].src]; val (w, h) = m.copy(framing = n).size(first.w, first.h, 0); m.copy(framing = Geometry.hold(n, w.toFloat(), h.toFloat(), r.w.toFloat(), r.h.toFloat(), clip.turn)) }
-                Row(Modifier.scrollRow().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { for ((n, a) in listOf("Original" to null, "9:16" to 9f / 16, "1:1" to 1f, "4:5" to .8f, "3:4" to .75f, "4:3" to 4f / 3, "16:9" to 16f / 9, "21:9" to 21f / 9)) Pill(n, f.aspect == a) { set(null, f.copy(aspect = a)) }
-                    if (f.aspect != null || many) { Pill("Fill", f.fill) { set(null, f.copy(fill = true)) }; Pill("Whole picture", !f.fill) { set(null, f.copy(fill = false, straighten = 0f)) } } }
+                val f = movie.framing; val r = desk.reels[clip.src]; val sw = r.w.toFloat(); val sh = r.h.toFloat(); val own = if (clip.turn % 180 != 0) sh / sw else sw / sh
+                fun set(step: String?, n: Framing) = desk.change(step) { m -> val first = desk.reels[m.clips[0].src]; val (w, h) = m.copy(framing = n).size(first.w, first.h, 0); m.copy(framing = Geometry.hold(n, w.toFloat(), h.toFloat(), sw, sh, clip.turn)) }
+                fun shape(a: Float) { onLock(a); val base = f.copy(fill = true); set(null, Geometry.framing(Geometry.shaped(Geometry.crop(base, sw, sh, clip.turn), a, sw, sh, clip.turn, f.straighten), base, sw, sh, clip.turn)) }
+                Row(Modifier.scrollRow().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Pill("Free", lock == null && f.fill) { onLock(null); if (!f.fill) set(null, Framing()) }
+                    Pill("Original", lock == own && f.fill) { shape(own) }
+                    for ((n, a) in listOf("1:1" to 1f, "9:16" to 9f / 16, "16:9" to 16f / 9, "4:5" to .8f, "3:4" to .75f, "4:3" to 4f / 3, "21:9" to 21f / 9)) Pill(n, if (f.fill) lock == a else f.aspect == a) { if (f.fill) shape(a) else { onLock(a); set(null, f.copy(aspect = a)) } }
+                }
+                Row(Modifier.scrollRow().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // What is kept turns with the picture.
+                    Pill("Turn", false) { desk.change { m -> val g = m.framing; val n = m.with(at) { it.copy(turn = (it.turn + 90) % 360) }; if (many) n else n.copy(framing = g.copy(aspect = g.aspect?.let { 1 / it }, panX = -g.panY, panY = g.panX)) }; lock?.let { onLock(1 / it) } }
+                    Pill("Mirror", clip.flip) { desk.change { m -> val g = m.framing; val n = m.with(at) { it.copy(flip = !it.flip) }; if (many) n else n.copy(framing = g.copy(panX = -g.panX, straighten = -g.straighten)) } }
+                    if (f.aspect != null) Pill("Bars, nothing cut off", !f.fill) { if (f.fill) set(null, Framing(f.aspect, false)) else shape(f.aspect) }
+                }
                 if (f.fill) Dial("Straighten", f.straighten, -30f..30f, 0f, { "%.1f°".format(it) }, desk::settle) { v -> set("straighten", f.copy(straighten = v)) }
-                Dial("Zoom", f.zoom, 1f..4f, 1f, { "%.1f×".format(it) }, desk::settle) { v -> set("frame", f.copy(zoom = v)) }
-                Text("Drag the picture to move it, pinch to zoom.", color = Dim, style = MaterialTheme.typography.bodySmall)
+                Text(if (f.fill) "Drag the corners or sides. Drag inside to move, pinch to resize." else "The whole picture, with bars to fill the shape.", color = Dim, style = MaterialTheme.typography.bodySmall)
             }
             Tool.Text -> TextTool(desk, word, onWord)
-            Tool.Music -> {
+            Tool.Sound -> {
                 val s = movie.song
+                Dial(if (many) "Sound of clip ${at + 1}" else "Sound of the video", if (movie.mute) 0f else clip.volume, 0f..2f, 1f, { "${(it * 100).toInt()}%" }, desk::settle) { v -> desk.change("volume") { m -> m.copy(mute = false).with(at) { it.copy(volume = v) } } }
+                Row(Modifier.padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { Pill(if (many) "Mute every clip" else "Mute", movie.mute) { desk.change { it.copy(mute = !it.mute) } }
+                    if (many && !movie.mute) Pill("Use for all clips", false) { desk.change { m -> m.copy(clips = m.clips.map { it.copy(volume = clip.volume) }) } } }
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Higher).clickable(onClick = onSong).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(WonderIcons.MusicNote, null, tint = SongTint); Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) { Text(s?.name ?: "Choose music or a recording", color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(if (s == null) "Plays under the whole movie" else if (s.len < movie.total) "Repeats until the movie ends. Tap to change" else "Tap to change", color = Dim, style = MaterialTheme.typography.bodySmall) }
+                    Column(Modifier.weight(1f)) { Text(s?.name ?: "Add music or a recording", color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(if (s == null) "Plays under the whole movie" else if (s.len < movie.total) "Repeats until the movie ends. Tap to change" else "Tap to change", color = Dim, style = MaterialTheme.typography.bodySmall) }
                     if (s != null) Plain(WonderIcons.Delete, "Remove the music") { desk.change { it.copy(song = null) } }
                 }
-                if (s != null) { Spacer(Modifier.height(8.dp)); Dial("Loudness of the music", s.volume, 0f..1f, .8f, { "${(it * 100).toInt()}%" }, desk::settle) { v -> desk.change("song") { m -> m.copy(song = m.song?.copy(volume = v)) } }
-                    Dial("Sound of the video", if (movie.mute) 0f else clip.volume, 0f..2f, 1f, { "${(it * 100).toInt()}%" }, desk::settle) { v -> desk.change("volume") { m -> m.copy(mute = false, clips = m.clips.map { it.copy(volume = v) }) } } }
+                if (s != null) { Spacer(Modifier.height(8.dp)); Dial("Loudness of the music", s.volume, 0f..1f, .8f, { "${(it * 100).toInt()}%" }, desk::settle) { v -> desk.change("song") { m -> m.copy(song = m.song?.copy(volume = v)) } } }
             }
             Tool.Fade -> Row(Modifier.padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Pill("In from black", movie.fadeIn) { desk.change { it.copy(fadeIn = !it.fadeIn) }; desk.show(0) }; Pill("Out to black", movie.fadeOut) { desk.change { it.copy(fadeOut = !it.fadeOut) } }

@@ -4,6 +4,7 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /*
@@ -74,7 +75,9 @@ data class Movie(
     fun size(firstW: Int, firstH: Int, short: Int): Pair<Int, Int> {
         val c = clips.firstOrNull(); val w = if ((c?.turn ?: 0) % 180 != 0) firstH else firstW; val h = if ((c?.turn ?: 0) % 180 != 0) firstW else firstH
         if (w <= 0 || h <= 0) return 1280 to 720
-        val a = framing.aspect ?: (w.toFloat() / h); val s = if (short > 0) short else min(w, h)
+        val a = framing.aspect ?: (w.toFloat() / h)
+        // Cut out of the middle of a big picture, it has as many pixels as were cut out: blowing it up only makes the file bigger.
+        val s = if (short > 0) short else if (!framing.fill) min(w, h) else Geometry.crop(framing, firstW.toFloat(), firstH.toFloat(), c?.turn ?: 0, a).let { min(it.w * w, it.h * h).roundToInt().coerceIn(min(160, min(w, h)), min(w, h)) }
         fun even(v: Float) = (v / 2f + .5f).toInt().coerceAtLeast(1) * 2
         return if (a >= 1f) even(s * a) to even(s.toFloat()) else even(s.toFloat()) to even(s / a)
     }
@@ -113,6 +116,11 @@ class Filter(val name: String, val m: FloatArray) {
     }
 }
 
+/** The part of a picture that is kept: its middle and its size, 0 to 1 of the picture as it stands (turned, before straightening), y going down. */
+data class Crop(val x: Float = .5f, val y: Float = .5f, val w: Float = 1f, val h: Float = 1f) {
+    val left get() = x - w / 2; val top get() = y - h / 2; val right get() = x + w / 2; val bottom get() = y + h / 2
+}
+
 /** Where each point of the finished picture comes from. */
 object Geometry {
     /**
@@ -136,9 +144,72 @@ object Geometry {
         val o = at(0f, 0f); val x = at(1f, 0f); val y = at(0f, 1f)
         return floatArrayOf(x.first - o.first, x.second - o.second, 0f, y.first - o.first, y.second - o.second, 0f, o.first, o.second, 1f)
     }
+    private fun shape(sw: Float, sh: Float, turn: Int) = if (turn % 180 != 0) sh to sw else sw to sh
+
+    /** The part of the picture that [f] shows. [aspect] is the finished shape when [f] leaves it to the video. */
+    fun crop(f: Framing, sw: Float, sh: Float, turn: Int, aspect: Float? = null): Crop {
+        val (tw, th) = shape(sw, sh, turn); val a = f.aspect ?: aspect ?: (tw / th)
+        val k = scale(a, 1f, tw, th, f.copy(fill = true)); val w = a / k; val h = 1f / k
+        return Crop(.5f - f.panX * w / tw, .5f - f.panY * h / th, w / tw, h / th)
+    }
+
+    /** The framing that shows exactly [c]. The whole picture is no framing at all. */
+    fun framing(c: Crop, f: Framing, sw: Float, sh: Float, turn: Int): Framing {
+        val (tw, th) = shape(sw, sh, turn); val w = c.w * tw; val h = c.h * th
+        if (abs(f.straighten) < .05f && c.w > .998f && c.h > .998f) return Framing()
+        val a = w / h; val base = scale(a, 1f, tw, th, Framing(a, straighten = f.straighten))
+        return Framing(a, true, (a / w / base).coerceIn(1f, MOST), (.5f - c.x) * tw / w, (.5f - c.y) * th / h, f.straighten)
+    }
+
+    /** Is all of [c] inside the picture, turned by [degrees] under it? */
+    fun inside(c: Crop, tw: Float, th: Float, degrees: Float): Boolean {
+        val e = .0005f; if (c.left < -e || c.top < -e || c.right > 1 + e || c.bottom > 1 + e) return false
+        val a = Math.toRadians(degrees.toDouble()).toFloat(); val k = cos(a); val s = sin(a)
+        for (x in listOf(c.left, c.right)) for (y in listOf(c.top, c.bottom)) { val px = (x - .5f) * tw; val py = (.5f - y) * th; if (abs(k * px + s * py) > tw * (.5f + e) || abs(-s * px + k * py) > th * (.5f + e)) return false }
+        return true
+    }
+
+    /** As much of the way from [from] to [to] as stays inside the picture. */
+    private fun reach(from: Crop, to: Crop, tw: Float, th: Float, degrees: Float): Crop {
+        if (inside(to, tw, th, degrees)) return to
+        fun at(t: Float) = Crop(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t, from.w + (to.w - from.w) * t, from.h + (to.h - from.h) * t)
+        var a = 0f; var b = 1f; repeat(14) { val m = (a + b) / 2; if (inside(at(m), tw, th, degrees)) a = m else b = m }
+        return at(a)
+    }
+
+    /**
+     * Pulls a corner or a side of [c] by [dx], [dy] (parts of the picture). [ex] is -1 for the left side, 1 for the right, 0 for neither; [ey] the
+     * same for top and bottom; both 0 moves the whole. With [lock] (width by height, in pixels) the shape stays. The other side never moves.
+     */
+    fun pull(c: Crop, ex: Int, ey: Int, dx: Float, dy: Float, lock: Float?, sw: Float, sh: Float, turn: Int, degrees: Float): Crop {
+        val (tw, th) = shape(sw, sh, turn)
+        if (ex == 0 && ey == 0) { val x = reach(c, c.copy(x = c.x + dx), tw, th, degrees); return reach(x, x.copy(y = c.y + dy), tw, th, degrees) }
+        val lowW = max(LEAST, 1f / MOST); val lowH = max(LEAST, 1f / MOST)
+        fun sized(w: Float, h: Float) = Crop(if (ex == 0) c.x else if (ex > 0) c.left + w / 2 else c.right - w / 2, if (ey == 0) c.y else if (ey > 0) c.top + h / 2 else c.bottom - h / 2, w, h)
+        val w = max(lowW, c.w + dx * ex); val h = max(lowH, c.h + dy * ey)
+        if (lock != null) {
+            // The direction that was pulled furthest leads.
+            val ratio = lock * th / tw; val led = if (ex == 0) h * ratio else if (ey == 0 || abs(w - c.w) >= abs(h * ratio - c.w)) w else h * ratio
+            return reach(c, sized(max(led, max(lowW, lowH * ratio)), max(led, max(lowW, lowH * ratio)) / ratio), tw, th, degrees)
+        }
+        val one = reach(c, sized(w, c.h), tw, th, degrees); return reach(one, Crop(one.x, sized(w, h).y, one.w, h), tw, th, degrees)
+    }
+
+    /** The largest piece of shape [aspect] around the middle of [c], no larger than it has to be to keep what was chosen. */
+    fun shaped(c: Crop, aspect: Float, sw: Float, sh: Float, turn: Int, degrees: Float): Crop {
+        val (tw, th) = shape(sw, sh, turn); val full = crop(Framing(aspect, straighten = degrees), sw, sh, turn); val r = aspect * th / tw
+        // As wide or as high as before, whichever is more, as far as it fits; then moved back inside.
+        val w = min(full.w, max(c.w, c.h * r)); val want = Crop(c.x, c.y, w, w / r)
+        return reach(full.copy(w = w, h = w / r), want, tw, th, degrees)
+    }
+
+    const val LEAST = .08f
+    /** The closest a picture can be cut in. */
+    const val MOST = 16f
+
     private fun scale(cw: Float, ch: Float, tw: Float, th: Float, f: Framing): Float {
         val a = Math.toRadians(f.straighten.toDouble()); val c = abs(cos(a)).toFloat(); val s = abs(sin(a)).toFloat()
-        return (if (f.fill) max((cw * c + ch * s) / tw, (cw * s + ch * c) / th) else min(cw / tw, ch / th)) * f.zoom.coerceIn(1f, 8f)
+        return (if (f.fill) max((cw * c + ch * s) / tw, (cw * s + ch * c) / th) else min(cw / tw, ch / th)) * f.zoom.coerceIn(1f, MOST)
     }
     /** Keeps the picture over the whole frame: how far it can be moved at this zoom, in frames. */
     fun hold(f: Framing, cw: Float, ch: Float, sw: Float, sh: Float, turn: Int): Framing {

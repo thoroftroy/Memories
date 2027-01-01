@@ -82,6 +82,18 @@ object RecorderState {
     var savingNow by mutableStateOf(false)
 }
 
+/** The screen as it is held now. [x] and [y] can lag behind a turn; the screen's own shape and [rotation] don't. */
+fun screenShape(x: Int, y: Int, ownW: Int, ownH: Int, rotation: Int): Pair<Int, Int> {
+    val wide = if (rotation % 2 == 0) ownW > ownH else ownH > ownW
+    return if (ownW != ownH && x != y && (x > y) != wide) y to x else x to y
+}
+
+/** The size of a recording's picture. */
+fun recordSize(x: Int, y: Int, ownW: Int, ownH: Int, rotation: Int, pct: Int): Pair<Int, Int> {
+    val (w, h) = screenShape(x, y, ownW, ownH, rotation)
+    return ((w * pct / 100) and 1.inv()).coerceAtLeast(144) to ((h * pct / 100) and 1.inv()).coerceAtLeast(144)
+}
+
 private class Sample(val video: Boolean, val data: ByteArray, val ptsUs: Long, val key: Boolean)
 
 /**
@@ -115,7 +127,7 @@ class ScreenCapture(
     private var preUs = 0L
     @Volatile private var running = false
 
-    private var venc: MediaCodec? = null
+    @Volatile private var venc: MediaCodec? = null
     private var aenc: MediaCodec? = null
     private var display: VirtualDisplay? = null
     private var surface: Surface? = null
@@ -131,20 +143,76 @@ class ScreenCapture(
         if (!cfg.clipMode) return
         if (!on && synchronized(lock) { recording }) return
         val e = venc ?: return
+        if (!on) mixer?.paused = true
         synchronized(lock) {
             asleep = !on
             // What was kept before the screen went off is from another moment: a clip saved now must not jump across the gap.
             if (on && !recording && !wantRecording) { ring.clear(); ringBytes = 0 }
         }
         runCatching { e.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_SUSPEND, if (on) 0 else 1); if (on) putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
+        if (on) mixer?.let { it.paused = false; it.again() }
+    }
+
+    private var size = 0 to 0
+    private val dpi = ctx.resources.displayMetrics.densityDpi
+    /** One turn or stop at a time. */
+    private val turning = Any()
+    private var fileAt = 0L
+    private var fromBuffer = false
+
+    private var mixer: ScreenMixer? = null
+    private fun shapeNow(): Pair<Int, Int> {
+        val d = ctx.getSystemService(DisplayManager::class.java).getDisplay(android.view.Display.DEFAULT_DISPLAY); val real = android.graphics.Point()
+        @Suppress("DEPRECATION") d.getRealSize(real)
+        return screenShape(real.x, real.y, d.mode.physicalWidth, d.mode.physicalHeight, d.rotation)
+    }
+
+    /**
+     * The phone was turned. A video has one shape from start to end, so clip mode, left on for hours, kept the shape of the moment it was
+     * turned on, and every clip made the other way up came out small between black bars. Now the silent buffer starts again in the new
+     * shape. So does a recording that has only just begun; one that is well under way keeps its shape.
+     */
+    fun turned() = synchronized(turning) {
+        val mix = mixer ?: return@synchronized
+        if (!running || asleep) return@synchronized
+        val shape = shapeNow(); val now = recordSize(shape.first, shape.second, shape.first, shape.second, 0, cfg.scalePct)
+        // Whatever becomes of the video's shape, the screen is drawn whole and in the middle.
+        mix.screen(shape.first, shape.second)
+        if (now == size) return@synchronized
+        val old = venc ?: return@synchronized; val oldSurface = surface; val oldThread = vThread
+        fun wellUnderWay(ms: Long) = recording && (fromBuffer || android.os.SystemClock.elapsedRealtime() - fileAt > ms)
+        if (synchronized(lock) { wellUnderWay(2_500) }) return@synchronized
+        val enc = encoder(now.first, now.second); val s = enc.createInputSurface(); enc.start()
+        val taken = synchronized(lock) {
+            // A clip may have been started in the meantime: that one keeps the old shape.
+            if (wellUnderWay(4_000)) false else {
+                if (recording) { runCatching { muxer?.stop() }; runCatching { muxer?.release() }; muxer = null; outFile?.delete(); outFile = null; recording = false; wantRecording = true; preUs = 0 }
+                ring.clear(); ringBytes = 0; vFormat = null; venc = enc; surface = s; size = now; true
+            }
+        }
+        if (!taken) { runCatching { enc.stop() }; enc.release(); s.release(); return@synchronized }
+        vThread = Thread({ drainLoop(enc, true) }, "cinema-rec-video").also { it.start() }
+        mix.to(s, now.first, now.second)
+        runCatching { oldThread?.join(1000) }
+        runCatching { old.stop() }; runCatching { old.release() }; runCatching { oldSurface?.release() }
     }
 
     fun start() {
-        val real = android.graphics.Point()
-        @Suppress("DEPRECATION") ctx.getSystemService(WindowManager::class.java).defaultDisplay.getRealSize(real)
-        val w = ((real.x * cfg.scalePct / 100) and 1.inv()).coerceAtLeast(144)
-        val h = ((real.y * cfg.scalePct / 100) and 1.inv()).coerceAtLeast(144)
-        val dpi = ctx.resources.displayMetrics.densityDpi
+        val shape = shapeNow(); size = recordSize(shape.first, shape.second, shape.first, shape.second, 0, cfg.scalePct); val (w, h) = size
+        val enc = encoder(w, h)
+        val s = enc.createInputSurface(); surface = s
+        enc.start()
+        venc = enc
+        running = true
+        val side = maxOf(w, h); val mix = ScreenMixer(side); mixer = mix
+        mix.screen(shape.first, shape.second); mix.to(s, w, h)
+        display = projection.createVirtualDisplay("WonderdeskCinemaRecorder", side, side, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, mix.input, null, null)
+        vThread = Thread({ drainLoop(enc, true) }, "cinema-rec-video").also { it.start() }
+        if (cfg.audio != 0) runCatching { startAudio() }.onFailure { RecorderState.message = "Sound could not be captured, recording video only" ; cfgAudioFailed() }
+        if (!cfg.clipMode) beginRecording(0)
+    }
+
+    private fun encoder(w: Int, h: Int): MediaCodec {
         val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, cfg.mbps * 1_000_000)
@@ -174,14 +242,7 @@ class ScreenCapture(
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, if (cfg.clipMode) 1 else 2)
             }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
-        surface = enc.createInputSurface()
-        enc.start()
-        venc = enc
-        running = true
-        display = projection.createVirtualDisplay("WonderdeskCinemaRecorder", w, h, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)
-        vThread = Thread({ drainLoop(enc, true) }, "cinema-rec-video").also { it.start() }
-        if (cfg.audio != 0) runCatching { startAudio() }.onFailure { RecorderState.message = "Sound could not be captured, recording video only" ; cfgAudioFailed() }
-        if (!cfg.clipMode) beginRecording(0)
+        return enc
     }
 
     /** If audio failed to start the muxer must not wait for an audio track forever. */
@@ -240,12 +301,12 @@ class ScreenCapture(
     private fun drainLoop(codec: MediaCodec, video: Boolean) {
         val info = MediaCodec.BufferInfo()
         try {
-            while (running) {
+            while (running && (!video || codec === venc)) {
                 if (drainOnce(codec, video, info, 10_000)) break
             }
         } catch (e: Exception) {
             // Without the picture nothing is being recorded any more: say so instead of looking busy for ever.
-            if (running && video) onBroken("Android's video encoder stopped")
+            if (running && video && codec === venc) onBroken("Android's video encoder stopped")
         }
     }
 
@@ -256,6 +317,7 @@ class ScreenCapture(
             when {
                 i == MediaCodec.INFO_TRY_AGAIN_LATER -> return false
                 i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> synchronized(lock) {
+                    if (video && codec !== venc) return true
                     if (video) vFormat = codec.outputFormat else aFormat = codec.outputFormat
                     startMuxerIfReady()
                 }
@@ -264,7 +326,7 @@ class ScreenCapture(
                     if (out != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                         val bytes = ByteArray(info.size)
                         out.position(info.offset); out.limit(info.offset + info.size); out.get(bytes)
-                        onSample(Sample(video, bytes, info.presentationTimeUs, (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0))
+                        synchronized(lock) { if (!video || codec === venc) onSample(Sample(video, bytes, info.presentationTimeUs, (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0)) }
                     }
                     codec.releaseOutputBuffer(i, false)
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return true
@@ -341,7 +403,7 @@ class ScreenCapture(
         vTrack = m.addTrack(vf)
         aTrack = aFormat?.let { m.addTrack(it) } ?: -1
         m.start()
-        muxer = m; outFile = f; base = -1; needKey = true
+        muxer = m; outFile = f; base = -1; needKey = true; fileAt = android.os.SystemClock.elapsedRealtime(); fromBuffer = preUs > 0
         val newest = ring.lastOrNull()?.ptsUs ?: 0L
         val want = newest - preUs
         var start = ring.indexOfLast { it.video && it.key && it.ptsUs <= want }
@@ -382,7 +444,7 @@ class ScreenCapture(
         f
     }
 
-    fun stop(): File? {
+    fun stop(): File? = synchronized(turning) {
         running = false
         runCatching { venc?.signalEndOfInputStream() }
         runCatching { vThread?.join(1500) }
@@ -390,12 +452,13 @@ class ScreenCapture(
         val f = endRecording()
         RecorderState.writing = false
         runCatching { display?.release() }
+        runCatching { mixer?.close() }; mixer = null
         runCatching { surface?.release() }
         runCatching { venc?.stop() }; runCatching { venc?.release() }
         runCatching { aenc?.stop() }; runCatching { aenc?.release() }
         runCatching { projection.stop() }
         ring.clear(); ringBytes = 0
-        return f
+        f
     }
 }
 
@@ -454,8 +517,9 @@ class RecorderService : Service() {
         }
         RecorderState.running = true; RecorderState.clipMode = cfg.clipMode; RecorderState.startedAt = System.currentTimeMillis(); RecorderState.message = ""
         if (cfg.clipMode && screenWatch == null) screenWatch = object : android.content.BroadcastReceiver() {
-            override fun onReceive(c: Context, i: Intent) { capture?.screenOn(i.action == Intent.ACTION_SCREEN_ON) }
+            override fun onReceive(c: Context, i: Intent) { capture?.screenOn(i.action == Intent.ACTION_SCREEN_ON); if (i.action == Intent.ACTION_SCREEN_ON) main.postDelayed(turn, 250) }
         }.also { r -> runCatching { registerReceiver(r, android.content.IntentFilter().apply { addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON) }) } }
+        runCatching { getSystemService(DisplayManager::class.java).registerDisplayListener(turnWatch, main) }
         refreshNotice()
         announce()
     }
@@ -529,7 +593,7 @@ class RecorderService : Service() {
     /** A short heads-up when recording begins, so it is obvious that something is capturing the screen and how to manage it. */
     private fun announce() {
         val clip = CaptureConfig.load(this).clipMode
-        val b = NotificationCompat.Builder(this, ALERT_CHANNEL).setSmallIcon(R.drawable.ic_tile_record).setAutoCancel(true).setTimeoutAfter(7000)
+        val b = NotificationCompat.Builder(this, ALERT_CHANNEL).setSmallIcon(R.drawable.ic_tile_record).setGroup("rec-alert").setAutoCancel(true).setTimeoutAfter(7000)
             .setCategory(NotificationCompat.CATEGORY_STATUS).setPriority(NotificationCompat.PRIORITY_HIGH).setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentTitle(if (clip) "Clip mode is on" else "Memories is recording your screen")
             .setContentText(if (clip) "Tap Clip to keep the last few seconds. Nothing else is saved." else "Pull down the notification shade any time to stop and save.")
@@ -546,8 +610,9 @@ class RecorderService : Service() {
     /** Lets the Wonderdesk Launcher's floating button know what the recorder is doing, so it can hide itself from the recording and offer Clip and Stop. */
     private fun tellLauncher() = RecorderControl.tell(this)
 
+    /** In a group of its own: bundled with the short pop-up, its Stop button was folded away just when a recording had begun. */
     private fun notice(): Notification {
-        val b = NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_tile_record).setOngoing(true).setOnlyAlertOnce(true)
+        val b = NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_tile_record).setGroup("rec-live").setOngoing(true).setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE).setVisibility(NotificationCompat.VISIBILITY_PUBLIC).setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openRecordTab())
@@ -566,9 +631,17 @@ class RecorderService : Service() {
     }
 
     private var screenWatch: android.content.BroadcastReceiver? = null
+    private val turnWatch = object : DisplayManager.DisplayListener {
+        override fun onDisplayChanged(id: Int) { if (id == android.view.Display.DEFAULT_DISPLAY) { main.removeCallbacks(turn); main.postDelayed(turn, 250) } }
+        override fun onDisplayAdded(id: Int) {}
+        override fun onDisplayRemoved(id: Int) {}
+    }
+    /** A moment later, when the turn has settled, and not on the main thread: starting an encoder takes a while. */
+    private val turn = Runnable { capture?.let { c -> Thread { runCatching { c.turned() } }.start() } }
 
     override fun onDestroy() {
         screenWatch?.let { runCatching { unregisterReceiver(it) } }; screenWatch = null
+        main.removeCallbacks(turn); runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(turnWatch) }
         capture?.let { c -> Thread { runCatching { c.stop() } }.start() }
         capture = null
         if (live === this) live = null
