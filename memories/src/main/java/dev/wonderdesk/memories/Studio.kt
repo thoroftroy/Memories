@@ -298,7 +298,7 @@ fun StudioScreen(uri: android.net.Uri, onClose: () -> Unit) {
         textAsk = false
         if (t.isNotBlank()) { d.snapshot(); val l = d.add(t.take(20).replace('\n', ' '), textLayerBitmap(t, color, d.h / 9f)); l.name = "Text: " + t.take(14) }
     }
-    if (replaceAsk && d != null) AlertDialog(onDismissRequest = { replaceAsk = false }, title = { Text("Replace the original?") },
+    if (replaceAsk && d != null) WonderDialog(onDismissRequest = { replaceAsk = false }, title = { Text("Replace the original?") },
         text = { Text(if (safe) "The original picture in the Safe folder is overwritten with this edit. A copy is safer." else "The original picture is overwritten with this edit. Android asks once more before it does. A copy is safer.") },
         confirmButton = { TextButton(onClick = {
             replaceAsk = false

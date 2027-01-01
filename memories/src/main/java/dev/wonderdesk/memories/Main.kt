@@ -1074,7 +1074,7 @@ private fun EditorScreen(uri: Uri, onClose: () -> Unit, onStudio: () -> Unit = {
             }
         }
     }
-    if (replaceAsk) AlertDialog(onDismissRequest = { replaceAsk = false }, title = { Text("Replace the original?") },
+    if (replaceAsk) WonderDialog(onDismissRequest = { replaceAsk = false }, title = { Text("Replace the original?") },
         text = { Text(if (safe) "The original picture in the Safe folder is overwritten with this edit. A copy is safer." else "The original picture is overwritten with this edit. Android asks once more before it does. A copy is safer.") },
         confirmButton = { TextButton(onClick = {
             replaceAsk = false

@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.provider.Settings
 import android.os.Bundle
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
@@ -165,6 +166,18 @@ fun RecorderScreen() {
                 Chip("No sound", cfg.audio == 0, { change(cfg.copy(audio = 0)) })
                 Chip("Phone sound", cfg.audio == 2, { change(cfg.copy(audio = 2)) }, WonderIcons.Movie)
                 Chip("Microphone", cfg.audio == 1, { change(cfg.copy(audio = 1)) }, WonderIcons.Mic)
+            }
+        }
+        // Android 15 and later hide what notifications say while the screen is recorded, and tell apps. Only the owner of the phone can turn that off.
+        if (Build.VERSION.SDK_INT >= 35) {
+            val developer = Settings.Global.getInt(c.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1
+            Panel(title = "Notifications while recording", footer = "Android hides their text while the screen is recorded. To see them as usual, " +
+                (if (developer) "turn on “Disable screen share protections” in Developer options." else "open About phone, tap Build number seven times, then come back here.") +
+                " Apps can still find out that the screen is being recorded: no recorder can prevent that.") {
+                ListRow("Show them as usual", subtitle = if (developer) "Opens Developer options" else "Opens About phone", icon = WonderIcons.Notifications, chevron = true, onClick = {
+                    val i = if (developer) Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).putExtra(":settings:fragment_args_key", "disable_screen_share_protections_for_apps_and_notifications") else Intent(Settings.ACTION_DEVICE_INFO_SETTINGS)
+                    runCatching { c.startActivity(i) }
+                })
             }
         }
     }

@@ -47,9 +47,9 @@ import java.util.Locale
 
 /** How a recording is made. Saved by the Record tab, read by the service and the quick tile. */
 data class CaptureConfig(
-    val scalePct: Int = 80,
+    val scalePct: Int = 75,
     val fps: Int = 30,
-    val mbps: Int = 6,
+    val mbps: Int = 8,
     /** 0 none, 1 microphone, 2 sound playing on the phone */
     val audio: Int = 0,
     /** Seconds kept in the silent buffer in clip mode, and how far back a clip reaches. */
@@ -63,7 +63,8 @@ data class CaptureConfig(
     companion object {
         fun load(c: Context): CaptureConfig {
             val p = c.getSharedPreferences("cinema", Context.MODE_PRIVATE)
-            return CaptureConfig(p.getInt("rec_scale", 80), p.getInt("rec_fps", 30), p.getInt("rec_mbps", 6), p.getInt("rec_audio", 0),
+            return CaptureConfig(p.getInt("rec_scale", 75).let { if (it == 80) 75 else it }, p.getInt("rec_fps", 30), p.getInt("rec_mbps", 8).let { if (it == 6) 8 else it },   // 80 and 6 were the defaults once, and not among the choices
+                 p.getInt("rec_audio", 0),
                 p.getInt("rec_buffer", 15).coerceIn(3, 60), p.getBoolean("rec_clip", false))
         }
     }
