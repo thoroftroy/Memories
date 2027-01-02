@@ -33,6 +33,8 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:1.4.1")
     // Reads text in photos so search can find it. The model ships inside the app: it works offline and needs no Google services.
     implementation("com.google.mlkit:text-recognition:16.0.1")
+    // Reads QR codes in photos, also inside the app and offline.
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
 }
 
 // The text reader in photos brings a native library per processor type. Old 32-bit Intel phones can't run Android 10, so

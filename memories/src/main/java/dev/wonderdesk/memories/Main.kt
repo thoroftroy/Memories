@@ -814,7 +814,7 @@ private fun Viewer(list: List<Photo>, start: Int, onClose: () -> Unit, onEdit: (
             val ph = items[i]
             // Videos keep their actions in the top bar, so the player's controls sit at the very bottom and cover little.
             if (ph.video) WonderVideo(ph.uri, active = pager.currentPage == i && !pager.isScrollInProgress, controls = chrome, onToggleControls = { chrome = it; slideshow = false })
-            else ZoomImage(ph, onTap = { chrome = !chrome; slideshow = false }, onDismiss = onClose, onFade = { fade = 1f - it * .85f; if (it > .05f) chrome = false })
+            else ZoomImage(ph, codes = chrome && !secure && pager.settledPage == i, dock = true, onTap = { chrome = !chrome; slideshow = false }, onDismiss = onClose, onFade = { fade = 1f - it * .85f; if (it > .05f) chrome = false })
         }
         AnimatedVisibility(chrome && current != null, Modifier.align(Alignment.TopCenter), enter = fadeIn() + slideInVertically { -it / 2 }, exit = fadeOut() + slideOutVertically { -it / 2 }) {
             val ph = current ?: return@AnimatedVisibility
@@ -917,12 +917,14 @@ private fun Snippet(text: String, q: String, modifier: Modifier) {
     Text(marked, modifier.fillMaxWidth().background(Color.Black.copy(alpha = .6f)).padding(4.dp, 2.dp), color = Color.White, fontSize = 10.sp, lineHeight = 12.sp, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
 }
 
+/** [codes]: look for QR codes and let them be tapped. Only while the controls show, when the label says where a code leads. [dock]: room for the buttons below. */
 @Composable
-private fun ZoomImage(ph: Photo, onTap: () -> Unit, onDismiss: (() -> Unit)? = null, onFade: (Float) -> Unit = {}) {
+private fun ZoomImage(ph: Photo, codes: Boolean = false, dock: Boolean = false, onTap: () -> Unit, onDismiss: (() -> Unit)? = null, onFade: (Float) -> Unit = {}) {
     val context = LocalContext.current
     var bmp by remember(ph.uri) { mutableStateOf(Gallery.cached(ph, 512) ?: Gallery.cached(ph, 256)) }
     var prog by remember(ph.uri) { mutableStateOf<Pair<Long, Long>?>(null) }
     var sharpening by remember(ph.uri) { mutableStateOf(false) }
+    var loaded by remember(ph.uri) { mutableStateOf(false) }
     val started = remember(ph.uri) { System.currentTimeMillis() }
     LaunchedEffect(ph.uri) {
         if (ph.uri.authority == "media") {
@@ -934,10 +936,17 @@ private fun ZoomImage(ph: Photo, onTap: () -> Unit, onDismiss: (() -> Unit)? = n
             bmp = withContext(Dispatchers.IO) { Gallery.loadProgressive(context, ph.uri, onProgress = { r, t -> prog = r to t }, onPass = { b -> bmp = b }) ?: bmp }
             sharpening = false
         }
+        loaded = true
     }
     // The searched words, marked in the picture itself so the marks zoom and move with it.
     val places by produceState(emptyList<PhotoText.Word>(), ph.id, Nav.marked.value) { value = if (Nav.marked.value.isBlank()) emptyList() else withContext(Dispatchers.IO) { PhotoText.places(context, ph.id, Nav.marked.value) } }
     val marked by produceState<Bitmap?>(null, bmp, places) { val b = bmp; value = if (b == null || places.isEmpty()) null else withContext(Dispatchers.Default) { markWords(b, places) } }
+    // QR codes: read once the picture is sharp and this page is the one you are looking at.
+    var found by remember(ph.uri) { mutableStateOf<List<PhotoCodes.Code>?>(null) }
+    var open by remember(ph.uri) { mutableStateOf<PhotoCodes.Code?>(null) }
+    LaunchedEffect(ph.uri, codes, loaded) { val b = bmp; if (codes && loaded && found == null && b != null) found = withContext(Dispatchers.Default) { runCatching { PhotoCodes.find(b) }.getOrDefault(emptyList()) } }
+    val shown = if (codes) found.orEmpty() else emptyList()
+    open?.let { CodeDialog(it) { open = null } }
     val img = remember(bmp, marked) { (marked ?: bmp)?.asImageBitmap() }
     if (img == null) {
         val (r, t) = prog ?: (0L to -1L)
@@ -948,7 +957,19 @@ private fun ZoomImage(ph: Photo, onTap: () -> Unit, onDismiss: (() -> Unit)? = n
                 startedAt = started)
         }
     } else Box(Modifier.fillMaxSize()) {
-        ZoomableImage(img, ph.name, onTap = onTap, onDismiss = onDismiss, onDismissProgress = onFade)
+        ZoomableImage(img, ph.name, onTap = onTap, onDismiss = onDismiss, onDismissProgress = onFade, spots = remember(shown) { shown.map { it.at } }, onSpot = { i ->
+            // A web page opens at once (its address is on the label); anything else is shown first.
+            shown.getOrNull(i)?.let { q -> if (q.link != null && q.go != null) context.launchSafely(q.go) { open = q } else open = q }
+        })
+        if (shown.isNotEmpty()) Column(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = if (dock) 92.dp else 24.dp, start = 20.dp, end = 20.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            shown.take(3).forEach { q ->
+                Row(Modifier.clip(RoundedCornerShape(50)).background(Color.Black.copy(alpha = .72f)).clickable(onClickLabel = "What is in this code") { open = q }.heightIn(min = 44.dp).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(q.icon, null, Modifier.size(18.dp), tint = Color.White); Spacer(Modifier.width(8.dp))
+                    Text(q.label, color = Color.White, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (shown.size > 3) Text("and ${shown.size - 3} more: tap one in the picture", Modifier.clip(RoundedCornerShape(50)).background(Color.Black.copy(alpha = .6f)).padding(horizontal = 12.dp, vertical = 4.dp), color = Color.White, style = MaterialTheme.typography.labelSmall)
+        }
         if (sharpening && prog != null) Text("Sharpening…", Modifier.align(Alignment.BottomCenter).padding(bottom = 96.dp).clip(RoundedCornerShape(12.dp)).background(Color.Black.copy(alpha = .55f)).padding(horizontal = 12.dp, vertical = 6.dp), color = Color.White, style = MaterialTheme.typography.labelMedium)
     }
 }
@@ -1006,7 +1027,7 @@ private fun SingleViewer(uri: Uri, mime: String?, onClose: () -> Unit, onEdit: (
     SafeGuard(uri)
     Box(Modifier.fillMaxSize().viewerBackdrop(c, fade)) {
         if (video) WonderVideo(uri, active = true, controls = chrome, onToggleControls = { chrome = it })
-        else ZoomImage(ph, onTap = { chrome = !chrome }, onDismiss = onClose, onFade = { fade = 1f - it * .85f })
+        else ZoomImage(ph, codes = chrome, onTap = { chrome = !chrome }, onDismiss = onClose, onFade = { fade = 1f - it * .85f })
         AnimatedVisibility(chrome, Modifier.align(Alignment.TopCenter), enter = fadeIn(), exit = fadeOut()) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 ViewerTopBar(ph.name, null, onBack = onClose) {

@@ -29,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -191,10 +192,11 @@ fun MediaHud(text: String?, modifier: Modifier = Modifier) {
  * A photo that fits the screen: pinch (around your fingers) and double-tap to zoom, drag to pan with the edges held in
  * view, and, at normal size, swipe up or down to close ([onDismiss]); [onDismissProgress] reports 0..1 while dragging so the
  * viewer can fade. Horizontal swipes at normal size (or at the edge when zoomed) are left for a pager to go to the next photo.
+ * [spots] are places in the picture that can be tapped, as parts (0 to 1) of its width and height: they are outlined and call [onSpot].
  */
 @Composable
 fun ZoomableImage(image: ImageBitmap?, description: String?, onTap: () -> Unit, modifier: Modifier = Modifier, onDismiss: (() -> Unit)? = null,
-                  onDismissProgress: (Float) -> Unit = {}, overlay: @Composable BoxScope.() -> Unit = {}) {
+                  onDismissProgress: (Float) -> Unit = {}, spots: List<androidx.compose.ui.geometry.Rect> = emptyList(), onSpot: (Int) -> Unit = {}, overlay: @Composable BoxScope.() -> Unit = {}) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     val drag = remember { Animatable(0f) }
@@ -202,13 +204,23 @@ fun ZoomableImage(image: ImageBitmap?, description: String?, onTap: () -> Unit, 
     var box by remember { mutableStateOf(Size.Zero) }
     val c = rememberPlayerChrome()
     fun clamp(o: Offset, s: Float) = Offset(o.x.coerceIn(-(s - 1) * box.width / 2, (s - 1) * box.width / 2), o.y.coerceIn(-(s - 1) * box.height / 2, (s - 1) * box.height / 2))
+    /** Where the picture lies in the box before zooming. */
+    fun fit(b: Size): androidx.compose.ui.geometry.Rect { val w = (image?.width ?: 1).toFloat(); val h = (image?.height ?: 1).toFloat(); val k = minOf(b.width / w, b.height / h)
+        return androidx.compose.ui.geometry.Rect(Offset((b.width - w * k) / 2, (b.height - h * k) / 2), Size(w * k, h * k)) }
+    fun place(r: androidx.compose.ui.geometry.Rect, f: androidx.compose.ui.geometry.Rect) = androidx.compose.ui.geometry.Rect(f.left + r.left * f.width, f.top + r.top * f.height, f.left + r.right * f.width, f.top + r.bottom * f.height)
+    val spotsNow by rememberUpdatedState(spots); val onSpotNow by rememberUpdatedState(onSpot); val onTapNow by rememberUpdatedState(onTap)
     fun zoomTo(ts: Float, to: Offset) {
         val fs = scale; val fo = offset; val tt = clamp(to, ts)
         scope.launch { animate(0f, 1f, animationSpec = tween(260, easing = FastOutSlowInEasing)) { t, _ -> scale = fs + (ts - fs) * t; offset = fo + (tt - fo) * t } }
     }
     Box(modifier.fillMaxSize().onSizeChanged { box = Size(it.width.toFloat(), it.height.toFloat()) }
         .pointerInput(image) {
-            detectTapGestures(onTap = { onTap() }, onDoubleTap = { p ->
+            detectTapGestures(onTap = { p ->
+                // Back to where that is in the picture at normal size; small spots get a finger's width.
+                val mid = Offset(box.width / 2, box.height / 2); val q = (p - mid - offset) / scale + mid; val f = fit(box)
+                val hit = spotsNow.indices.filter { place(spotsNow[it], f).let { r -> r.inflate(maxOf(8.dp.toPx(), (48.dp.toPx() - r.minDimension) / 2) / scale) }.contains(q) }.minByOrNull { (place(spotsNow[it], f).center - q).getDistance() }
+                if (hit != null) onSpotNow(hit) else onTapNow()
+            }, onDoubleTap = { p ->
                 if (scale > 1.05f) zoomTo(1f, Offset.Zero) else zoomTo(2.5f, (Offset(size.width / 2f, size.height / 2f) - p) * 1.5f)
             })
         }
@@ -273,6 +285,11 @@ fun ZoomableImage(image: ImageBitmap?, description: String?, onTap: () -> Unit, 
             val shrink = 1f - (kotlin.math.abs(drag.value) / (box.height.coerceAtLeast(1f))) * .35f
             Image(image, description, Modifier.fillMaxSize().graphicsLayer {
                 scaleX = scale * shrink; scaleY = scale * shrink; translationX = offset.x; translationY = offset.y + drag.value
+            }.drawWithContent {
+                drawContent()
+                val f = fit(size); val line = 2.5.dp.toPx() / scale
+                spots.forEach { s -> val r = place(s, f).inflate(5.dp.toPx() / scale); val round = androidx.compose.ui.geometry.CornerRadius(8.dp.toPx() / scale)
+                    drawRoundRect(Color.Black.copy(alpha = .45f), r.topLeft, r.size, round, androidx.compose.ui.graphics.drawscope.Stroke(line * 2f)); drawRoundRect(c.accent, r.topLeft, r.size, round, androidx.compose.ui.graphics.drawscope.Stroke(line)) }
             }, contentScale = ContentScale.Fit)
         }
         overlay()

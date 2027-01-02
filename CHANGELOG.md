@@ -1,5 +1,11 @@
 # Memories changelog
 
+## v0.16.0
+
+- **QR codes in a photo can be tapped** (asked for 2 January). Open a photo and any QR code in it is outlined, with a label that says where it leads. Tap the code to open the page; tap the label to see everything in it, copy or share it
+- Also for Wi-Fi (join the network or copy the password), phone numbers, messages, email, places, contacts, two-factor keys and plain text. Several codes in one photo work too
+- Codes are read on the phone, offline, and nothing is opened until you tap
+
 ## v0.15.0
 
 - **Cropping with corners** (reported 30 December): the whole picture stays in view and you drag the corners and sides of what you keep, move it, or pinch it. Free, or a fixed shape. Turning, mirroring and straightening are in the same place, and what you cut out is saved with exactly its own pixels
