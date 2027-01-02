@@ -1,5 +1,12 @@
 # Memories changelog
 
+## v0.17.0
+
+- **Pictures from your computer no longer fill up Photos** (reported 2 January). The folders Ripple keeps on this phone now have their own group in Albums, "From your computer", with their subfolders inside. Search still finds them, after your own photos
+- Want them in Photos after all? Switch it in the menu or in Settings, "Computer pictures in Photos"
+- **Any album can be kept out of Photos**: open it and choose "Keep out of Photos" in the menu. Its videos leave the Videos tab too
+- Free up space leaves computer pictures alone, because deleting one on the phone also deletes it on the computer
+
 ## v0.16.0
 
 - **QR codes in a photo can be tapped** (asked for 2 January). Open a photo and any QR code in it is outlined, with a label that says where it leads. Tap the code to open the page; tap the label to see everything in it, copy or share it

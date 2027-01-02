@@ -196,7 +196,7 @@ fun CinemaLibrary(section: String, onPlay: (Video) -> Unit, onEdit: (Video) -> U
         askDelete = null
         VideoDeleter.delete(context, v.uri, ask = { deleteAsk.launch(androidx.activity.result.IntentSenderRequest.Builder(it).build()) }, done = { tick++ }, fail = { android.widget.Toast.makeText(context, "Couldn't delete it", android.widget.Toast.LENGTH_SHORT).show() })
     }, { askDelete = null }, danger = true) }
-    LaunchedEffect(granted, tick) { if (granted) videos = withContext(Dispatchers.IO) { Videos.all(context).filter { it.duration >= context.cInt("minLen", 0) * 1000L } } }
+    LaunchedEffect(granted, tick, dev.wonderdesk.memories.Tucked.showComputer, dev.wonderdesk.memories.Tucked.albums) { if (granted) videos = withContext(Dispatchers.IO) { dev.wonderdesk.memories.Tucked.load(context); Videos.all(context).filter { !dev.wonderdesk.memories.Tucked.isOut(it.path, it.folder) && it.duration >= context.cInt("minLen", 0) * 1000L } } }
     Column(Modifier.fillMaxSize()) {
     if (section != "record" && folder == null) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Chip("All videos", sub == "all", { sub = "all" }); Chip("Folders", sub == "folders", { sub = "folders" })

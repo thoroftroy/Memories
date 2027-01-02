@@ -23,12 +23,13 @@ class PhotoWidget : AppWidgetProvider() {
         private fun pool(c: Context, s: WidgetPrefs): List<Photo> {
             val all = Gallery.all(c).filter { !it.video }
             val fav = all.filter { it.favorite }
+            Tucked.load(c); val own = all.filter { !Tucked.isOut(it) }
             return when (s.str("source", "memories")) {
                 "favorites" -> fav
-                "recent" -> all.take(60)
+                "recent" -> own.take(60)
                 "album" -> all.filter { it.album == s.str("album", "Camera") }
-                else -> { val t = LocalDate.now(); all.filter { it.day.year < t.year && it.day.monthValue == t.monthValue && it.day.dayOfMonth == t.dayOfMonth }.ifEmpty { fav } }
-            }.ifEmpty { all.take(60) }
+                else -> { val t = LocalDate.now(); own.filter { it.day.year < t.year && it.day.monthValue == t.monthValue && it.day.dayOfMonth == t.dayOfMonth }.ifEmpty { fav } }
+            }.ifEmpty { own.take(60) }
         }
 
         fun build(c: Context, id: Int): RemoteViews {

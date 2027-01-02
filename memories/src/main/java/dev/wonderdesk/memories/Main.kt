@@ -193,17 +193,23 @@ fun MemoriesApp() {
         if (!latest) return@LaunchedEffect
         Nav.latest.value = false
         if (list.isEmpty()) return@LaunchedEffect
-        val shown = if (Nav.secure) list.filter { it.taken >= System.currentTimeMillis() - 10 * 60_000 }.ifEmpty { list.take(1) } else list
+        // The newest photo is one of yours, never a picture that just came over from the computer.
+        Tucked.load(context)
+        val own = list.filter { !Tucked.isOut(it) }.ifEmpty { list }
+        val shown = if (Nav.secure) own.filter { it.taken >= System.currentTimeMillis() - 10 * 60_000 }.ifEmpty { own.take(1) } else own
         Nav.session.intValue++; viewing = shown to 0
     }
     // A photo from the library (a camera's newest shot) opens in the full timeline, so you can swipe back through older ones.
     LaunchedEffect(external, photos) {
         val u = external ?: return@LaunchedEffect
-        val list = photos ?: return@LaunchedEffect
+        val everything = photos ?: return@LaunchedEffect
         val id = u.lastPathSegment?.toLongOrNull() ?: return@LaunchedEffect
         if (u.authority != "media") return@LaunchedEffect
-        val idx = list.indexOfFirst { it.id == id }
-        if (idx >= 0) { Nav.session.intValue++; viewing = (if (Nav.secure) list.filter { it.id == id || it.taken >= System.currentTimeMillis() - 10 * 60_000 } else list).let { l -> l to l.indexOfFirst { it.id == id } }; external = null }
+        Tucked.load(context)
+        // One that is kept out of Photos opens among the pictures of its own folder.
+        val it0 = everything.firstOrNull { it.id == id }
+        val list = if (it0 != null && Tucked.isOut(it0)) everything.filter { it.relPath == it0.relPath } else everything.filter { !Tucked.isOut(it) }
+        if (it0 != null) { Nav.session.intValue++; viewing = (if (Nav.secure) list.filter { it.id == id || it.taken >= System.currentTimeMillis() - 10 * 60_000 } else list).let { l -> l to l.indexOfFirst { it.id == id } }; external = null }
     }
     // Opened by another app: closing the photo closes Memories completely (gone from Recents too) and you are back where you were, such as the Wayfinder folder.
     fun closeExternal() { val back = Nav.fromApp; Nav.fromApp = false; Nav.secure = false; if (back) (context as Activity).finishAndRemoveTask() }
@@ -267,7 +273,9 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
         pendingMove = null
     }
     val all = photos.orEmpty()
-    LibraryPrefs.load(context)
+    LibraryPrefs.load(context); Tucked.load(context)
+    val inPhotos = remember(photos, Tucked.showComputer, Tucked.albums) { all.filter { !Tucked.isOut(it) } }
+    val pc = album?.takeIf { it.startsWith("pc:") }?.removePrefix("pc:")
     val textHits by produceState(emptyMap<Long, PhotoText.Found>(), q, PhotoText.version, photos) {
         if (q.trim().length < 2) { value = emptyMap(); return@produceState }
         delay(120) // a letter typed right after this one starts over
@@ -275,18 +283,22 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
     }
     val base = when {
         album?.startsWith("ua:") == true -> userAlbums.find { "ua:" + it.id == album }.let { ua -> all.filter { ua != null && it.id in ua.ids } }
-        album != null -> all.filter { it.album == album }
+        pc != null -> all.filter { Tucked.inside(it.relPath, pc) }
+        album != null -> all.filter { it.album == album && !it.onComputerFolder }
         tab == "favorites" -> all.filter { it.favorite }
-        tab == "videos" -> all.filter { it.video }
-        else -> all
-    }.filter { q.isBlank() || it.name.contains(q, true) || it.album.contains(q, true) || it.day.toString().contains(q) || it.id in textHits }.let { l -> LibraryPrefs.sorted(l).let { s -> if (bestFirst && q.isNotBlank()) s.sortedByDescending { textHits[it.id]?.score ?: 1 } else s } }
+        tab == "videos" -> inPhotos.filter { it.video }
+        // A search looks through everything; what is kept out of Photos comes after the rest.
+        q.isNotBlank() -> all
+        else -> inPhotos
+    }.filter { q.isBlank() || it.name.contains(q, true) || it.album.contains(q, true) || it.day.toString().contains(q) || it.id in textHits }.let { l -> LibraryPrefs.sorted(l).let { s -> if (bestFirst && q.isNotBlank()) s.sortedWith(compareBy<Photo> { album == null && Tucked.isOut(it) }.thenByDescending { textHits[it.id]?.score ?: 1 }) else s } }
     val sel = base.filter { it.id in selected }
     val toSafe = dev.wonderdesk.cinema.rememberSafeMover { selected = emptySet(); refresh() }
     val startTab by Nav.startTab
     LaunchedEffect(startTab) { startTab?.let { tab = it; album = null; Nav.startTab.value = null } }
     if (showTrash) { TrashScreen(onClose = { showTrash = false; refresh() }); return }
-    if (showClean) { CleanUpScreen(photos.orEmpty(), onClose = { showClean = false; refresh() }); return }
-    if (selected.isNotEmpty() || album != null) BackHandler { if (selected.isNotEmpty()) selected = emptySet() else album = null }
+    if (showClean) { CleanUpScreen(photos.orEmpty().filter { !it.onComputerFolder }, // deleting a synced picture here would delete it on the computer too
+        onClose = { showClean = false; refresh() }); return }
+    if (selected.isNotEmpty() || album != null) BackHandler { if (selected.isNotEmpty()) selected = emptySet() else album = up(album) }
     var showSort by remember { mutableStateOf(false) }
     if (showSort) WonderDialog(onDismissRequest = { showSort = false }, title = { Text("Sort photos") }, text = {
         Column {
@@ -312,9 +324,9 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
     // The frames drifting in the scene hold your own photos: the newest ones, or your favourites in Favourites. Recording, a red light blinks.
     val sceneCtx = LocalContext.current
     SceneFeedScope()
-    LaunchedEffect(tab == "favorites") {
+    LaunchedEffect(tab == "favorites", Tucked.showComputer, Tucked.albums) {
         val favs = tab == "favorites"
-        SceneFeed.pictures = withContext(Dispatchers.IO) { runCatching { Gallery.all(sceneCtx).filter { !it.video && (!favs || it.favorite) }.take(7).mapNotNull { Gallery.thumb(sceneCtx, it, 220) } }.getOrDefault(emptyList()) }
+        SceneFeed.pictures = withContext(Dispatchers.IO) { runCatching { Gallery.all(sceneCtx).filter { !it.video && if (favs) it.favorite else !Tucked.isOut(it) }.take(7).mapNotNull { Gallery.thumb(sceneCtx, it, 220) } }.getOrDefault(emptyList()) }
     }
     SideEffect { SceneFeed.state = if (tab == "record" && rec.writing) "recording" else "" }
     // Only a recording saved while you are here: the count outlives the screen, so opening Memories must not celebrate an old one.
@@ -324,8 +336,8 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
         tabs = if (selected.isNotEmpty()) emptyList() else listOf(WonderTab("photos", "Photos", WonderIcons.PhotoLibrary), WonderTab("albums", "Albums", WonderIcons.Collections),
             WonderTab("favorites", "Favourites", WonderIcons.Favorite), WonderTab("videos", "Videos", WonderIcons.Movie), WonderTab("record", "Record", WonderIcons.Videocam)),
         selectedTab = tab, onTab = { tab = it; album = null },
-        title = when { selected.isNotEmpty() -> "${selected.size} selected"; album?.startsWith("ua:") == true -> userAlbums.find { "ua:" + it.id == album }?.name ?: "Album"; album != null -> album!!; tab == "albums" -> "Albums"; tab == "favorites" -> "Favourites"; tab == "videos" -> "Videos"; tab == "record" -> "Record screen"; else -> "Memories" },
-        onBack = when { selected.isNotEmpty() -> ({ selected = emptySet() }); album != null -> ({ album = null }); else -> null },
+        title = when { selected.isNotEmpty() -> "${selected.size} selected"; album?.startsWith("ua:") == true -> userAlbums.find { "ua:" + it.id == album }?.name ?: "Album"; pc != null -> pc.substringAfterLast('/'); album != null -> album!!; tab == "albums" -> "Albums"; tab == "favorites" -> "Favourites"; tab == "videos" -> "Videos"; tab == "record" -> "Record screen"; else -> "Memories" },
+        onBack = when { selected.isNotEmpty() -> ({ selected = emptySet() }); album != null -> ({ album = up(album) }); else -> null },
         actions = {
             if (selected.isNotEmpty()) {
                 ToolbarButton(WonderIcons.Share, "Share", {
@@ -352,6 +364,12 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
                 WonderMenuItem("New album", WonderIcons.CreateNewFolder) { newAlbum = emptySet() },
                 WonderMenuItem("Import albums from Google Photos…", WonderIcons.Download) { takeout.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) }
             ) else emptyArray()),
+            *(if (album != null && pc == null && album?.startsWith("ua:") != true) arrayOf(album!!.let { a -> val out = a in Tucked.albums
+                WonderMenuItem(if (out) "Show in Photos" else "Keep out of Photos", if (out) WonderIcons.Visibility else WonderIcons.VisibilityOff) {
+                    Tucked.keepOut(context, a, !out); toastRef.value(if (out) "“$a” shows in Photos again" else "“$a” is now only in Albums and search") } })
+            else if (Tucked.showComputer || all.any { it.onComputerFolder }) arrayOf(WonderMenuItem(if (Tucked.showComputer) "Hide computer pictures in Photos" else "Show computer pictures in Photos", WonderIcons.Folder) {
+                Tucked.showComputer(context, !Tucked.showComputer); toastRef.value(if (Tucked.showComputer) "Computer pictures show in Photos" else "Computer pictures are now only in Albums and search") })
+            else emptyArray()),
             WonderMenuItem("Slideshow", WonderIcons.Slideshow) { if (base.isNotEmpty()) onOpen(base.filter { !it.video }.ifEmpty { base }, -1) },
             WonderMenuItem(if (LibraryPrefs.onThisDay) "Hide On this day" else "Show On this day", WonderIcons.History) { LibraryPrefs.onThisDay = !LibraryPrefs.onThisDay; context.prefs("memories").edit().putBoolean("onThisDay", LibraryPrefs.onThisDay).apply() },
             WonderMenuItem("Free up space", WonderIcons.DeleteSweep) { showClean = true },
@@ -373,12 +391,13 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
             }
             if (searching && tab != "albums") SearchStatus(q, base.size, base.count { it.id in textHits }, bestFirst) { bestFirst = it }
             if (tab == "albums" && album == null) {
-                val albums = all.groupBy { it.album }.toList().sortedWith(compareByDescending<Pair<String, List<Photo>>> { it.first == "Camera" }.thenByDescending { it.second.size })
+                val fromPc = all.filter { it.onComputerFolder }.groupBy { Tucked.computerPath(it.relPath)!!.substringBefore('/') }.toList().sortedBy { it.first.lowercase() }
+                val albums = all.filter { !it.onComputerFolder }.groupBy { it.album }.toList().sortedWith(compareByDescending<Pair<String, List<Photo>>> { it.first == "Camera" }.thenByDescending { it.second.size })
                 ScrollToTopOnReselect(albumState)
                 LazyVerticalGrid(GridCells.Adaptive(150.dp), Modifier.fillMaxSize(), state = albumState, contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     item(span = { GridItemSpan(maxLineSpan) }, key = "special") {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Chip("Videos · ${all.count { it.video }}", false, { tab = "videos" }, icon = WonderIcons.Movie)
+                            Chip("Videos · ${inPhotos.count { it.video }}", false, { tab = "videos" }, icon = WonderIcons.Movie)
                             Chip("Favourites · ${all.count { it.favorite }}", false, { tab = "favorites" }, icon = WonderIcons.Favorite)
                             Chip("Trash", false, { showTrash = true }, icon = WonderIcons.Delete)
                         }
@@ -400,11 +419,33 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
                         Column(Modifier.clickable { album = name }) {
                             Thumb(list.first(), Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)), 384)
                             Text(name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
-                            Text("${list.size}", style = MaterialTheme.typography.labelSmall, color = p.secondaryText)
+                            Text("${list.size}" + if (name in Tucked.albums) " · not in Photos" else "", style = MaterialTheme.typography.labelSmall, color = p.secondaryText)
+                        }
+                    }
+                    if (fromPc.isNotEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "pchead") {
+                            Column(Modifier.padding(top = 6.dp)) {
+                                Text("From your computer", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold))
+                                Text(if (Tucked.showComputer) "Folders Ripple keeps on this phone. They also show in Photos" else "Folders Ripple keeps on this phone. They stay out of Photos", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
+                            }
+                        }
+                        items(fromPc, key = { "pc:" + it.first }) { (name, list) ->
+                            Column(Modifier.clickable { album = "pc:$name" }) {
+                                Thumb(list.first(), Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)), 384)
+                                Text(name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
+                                Text("${list.size}", style = MaterialTheme.typography.labelSmall, color = p.secondaryText)
+                            }
                         }
                     }
                 }
                 return@Column
+            }
+            if (pc != null && selected.isEmpty()) {
+                // The folders inside this one, as they are on the computer.
+                val inner = remember(photos, pc) { Tucked.below(all.map { it.relPath }, pc) }
+                if (inner.isNotEmpty()) Row(Modifier.scrollRow().padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    inner.forEach { (name, n) -> Chip("$name · $n", false, { album = "pc:$pc/$name" }, icon = WonderIcons.Folder) }
+                }
             }
             if (base.isEmpty()) { EmptyState(if (q.isNotBlank()) "No matches" else if (tab == "favorites") "No favourites yet" else "Nothing here", if (q.isNotBlank()) (if (PhotoText.busy()) "Photos are still being read. Matches appear here as they are found." else "Nothing with those words in its text, name, album or date.") else if (tab == "favorites") "Tap the heart on any photo to keep it here." else "Photos you take or save appear here.", icon = WonderIcons.PhotoLibrary); return@Column }
             val plain = LibraryPrefs.plain
@@ -413,7 +454,7 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
             val conf = androidx.compose.ui.platform.LocalConfiguration.current
             val across = (columns * conf.screenWidthDp / minOf(conf.screenWidthDp, conf.screenHeightDp).coerceAtLeast(1)).coerceIn(columns, 14)
             val showMemories = LibraryPrefs.onThisDay && tab == "photos" && album == null && q.isBlank() && selected.isEmpty()
-            val memories = remember(all, showMemories, LibraryPrefs.onThisDay) { if (showMemories) onThisDay(all) else emptyList() }
+            val memories = remember(inPhotos, showMemories, LibraryPrefs.onThisDay) { if (showMemories) onThisDay(inPhotos) else emptyList() }
             // Where each day starts in the grid, for the date shown while dragging the scroller.
             val starts = remember(groups, memories.isNotEmpty()) { var i = if (memories.isNotEmpty()) 1 else 0; groups.map { (d, l) -> (i to d).also { i += 1 + l.size } } }
             ScrollToTopOnReselect(gridState)
@@ -511,7 +552,7 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
         UserAlbums.update(context, album!!.removePrefix("ua:")) { it.copy(name = n.trim().ifBlank { it.name }) }; userAlbums = UserAlbums.load(context); renameAlbum = false }
     importing?.let { msg -> WonderDialog(onDismissRequest = {}, title = { Text("Importing albums") }, text = { Column { Text(msg); Spacer(Modifier.height(10.dp)); AquaProgress(null, Modifier.fillMaxWidth()) } }, confirmButton = {}) }
     if (moveTo) {
-        val albums = all.map { it.album }.distinct().sorted()
+        val albums = all.filter { !it.onComputerFolder }.map { it.album }.distinct().sorted()
         var newName by remember { mutableStateOf("") }
         WonderDialog(onDismissRequest = { moveTo = false }, title = { Text("Move ${sel.size} to…") }, text = {
             Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -525,6 +566,9 @@ private fun Library(photos: List<Photo>?, onOpen: (List<Photo>, Int) -> Unit, re
         }, confirmButton = { TextButton(onClick = { moveTo = false }) { Text("Cancel") } })
     }
 }
+
+/** One step back from an album: a folder inside a computer folder goes to the folder around it, anything else to the albums. */
+private fun up(album: String?): String? = album?.takeIf { it.startsWith("pc:") && '/' in it }?.substringBeforeLast('/')
 
 /* ------------------------------------------------ on this day, scroller, trash ------------------------------------------------ */
 
@@ -665,6 +709,10 @@ object LibraryPrefs {
                 icon = WonderIcons.Search, tint = Color(0xFF16A085))
             PanelDivider()
             SwitchRow("On this day", onThisDay, { onThisDay = it; context.prefs("memories").edit().putBoolean("onThisDay", it).apply() }, subtitle = "Show pictures from this date in earlier years at the top of Photos", icon = WonderIcons.History, tint = Color(0xFF1E7FE8))
+            PanelDivider()
+            Tucked.load(context)
+            SwitchRow("Computer pictures in Photos", Tucked.showComputer, { Tucked.showComputer(context, it) }, subtitle = if (Tucked.showComputer) "Ripple's folders show among your photos" else "Ripple's folders stay in Albums and search", icon = WonderIcons.Folder, tint = Color(0xFF2E86DE))
+            Tucked.albums.sorted().forEach { a -> PanelDivider(); ListRow(a, subtitle = "Kept out of Photos. Tap to show it there again", icon = WonderIcons.VisibilityOff, tint = Color(0xFF7F8C8D), onClick = { Tucked.keepOut(context, a, false) }) }
             PanelDivider()
             var cols by remember { mutableIntStateOf(context.prefs("memories").getInt("cols", 4)) }
             Text("Photos per row", Modifier.padding(start = 16.dp, top = 10.dp), style = MaterialTheme.typography.labelLarge)
